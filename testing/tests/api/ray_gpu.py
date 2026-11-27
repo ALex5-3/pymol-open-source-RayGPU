@@ -1,0 +1,72 @@
+'''
+ray_gpu: GPU ray tracing must match the CPU ray tracer.
+
+When PyMOL is built without GPU support, or no GPU is usable, or the scene
+uses a feature the GPU path does not cover yet, ray_gpu falls back to the CPU
+tracer and the images are identical. With a GPU the images may differ on a
+handful of silhouette and shadow edge pixels (float rounding).
+'''
+
+from pymol import cmd, testing
+
+W, H = 200, 150
+
+
+@testing.requires_version('3.2')
+class TestRayGpu(testing.PyMOLTestCase):
+
+    def _compare(self, count=None):
+        cmd.set('ray_gpu', 0)
+        cpu = self.get_imagearray(width=W, height=H, ray=1)
+        cmd.set('ray_gpu', 1)
+        gpu = self.get_imagearray(width=W, height=H, ray=1)
+        cmd.set('ray_gpu', 0)
+        if count is None:
+            count = W * H // 500  # 0.2 % of pixels
+        self.assertImageEqual(cpu, gpu, delta=8, count=count)
+
+    def _scene(self, rep):
+        cmd.fragment('trp')
+        cmd.fragment('tyr')
+        cmd.translate([6, 0, 0], 'tyr')
+        cmd.show_as(rep)
+        cmd.orient()
+        cmd.set('orthoscopic', 1)
+
+    def testSticks(self):
+        self._scene('sticks')
+        self._compare()
+
+    def testSpheres(self):
+        self._scene('spheres')
+        self._compare()
+
+    def testSurface(self):
+        self._scene('surface')
+        self._compare()
+
+    def testCartoonOpaqueBackground(self):
+        cmd.load(self.datafile('1oky-frag.pdb'))
+        cmd.show_as('cartoon')
+        cmd.orient()
+        cmd.set('orthoscopic', 1)
+        cmd.set('ray_opaque_background', 1)
+        cmd.set('antialias', 2)
+        self._compare()
+
+    def testNoShadowsNoFog(self):
+        self._scene('sticks')
+        cmd.set('ray_shadows', 0)
+        cmd.set('depth_cue', 0)
+        self._compare()
+
+    def testFallbackPerspective(self):
+        # perspective is not on the GPU yet: falls back, images identical
+        self._scene('sticks')
+        cmd.set('orthoscopic', 0)
+        self._compare(count=0)
+
+    def testFallbackTransparency(self):
+        self._scene('surface')
+        cmd.set('transparency', 0.5)
+        self._compare(count=0)

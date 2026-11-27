@@ -43,6 +43,7 @@ Z* -------------------------------------------------------------------
 #define SettingGetfv SettingGetGlobal_3fv
 
 #include"Basis.h"
+#include"RayGPU.h"
 
 #ifndef RAY_SMALL
 #define RAY_SMALL 0.00001
@@ -5854,6 +5855,33 @@ void RayRender(CRay * I, unsigned int *image, double timing,
     }
 
     OrthoBusyFast(I->G, 4, 20);
+
+    /* GPU path: hand the camera and light space bases to RayGPURender. It
+       returns false for anything it cannot reproduce, and the CPU tracer
+       below runs as usual. */
+    bool gpu_rendered = false;
+    if(ok && SettingGetGlobal_i(I->G, cSetting_ray_gpu)) {
+      RayGPURenderArgs gpu_args;
+      gpu_args.image = image;
+      gpu_args.width = width;
+      gpu_args.height = height;
+      gpu_args.mag = mag;
+      gpu_args.oversample_cutoff = oversample_cutoff;
+      gpu_args.perspective = perspective;
+      gpu_args.front = front;
+      gpu_args.back = back;
+      gpu_args.background = background;
+      gpu_args.fore_mask = fore_mask;
+      copy3f(bkrd_top, gpu_args.bkrd_top);
+      copy3f(bkrd_bottom, gpu_args.bkrd_bottom);
+      gpu_args.bkrd_is_gradient = bkrd_is_gradient;
+      gpu_args.ambient = ambient;
+      gpu_args.ray_trace_mode = ray_trace_mode;
+      gpu_args.n_light = n_light;
+      gpu_rendered = RayGPURender(I, gpu_args);
+    }
+
+    if(!gpu_rendered) {
 #ifndef _PYMOL_NOPY
     if(shadows && (n_thread > 1)) {     /* parallel execution */
 
@@ -6121,6 +6149,7 @@ void RayRender(CRay * I, unsigned int *image, double timing,
       }
       FreeP(rt);
     }
+    } /* end of CPU tracing (!gpu_rendered) */
   }
 
   if(ok && depth && ray_trace_mode) {
