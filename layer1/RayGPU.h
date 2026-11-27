@@ -1,0 +1,144 @@
+/*
+ * GPU ray tracing for PyMOL (first milestone).
+ *
+ * RayRender (Ray.cpp) keeps scene capture, primitive expansion and the camera
+ * and light space transforms on the CPU. When the `ray_gpu` setting is on and
+ * the scene only uses supported features, it hands the transformed bases to
+ * RayGPURender, which builds BVHs, packs the scene, and runs the Slang kernel
+ * (layer1/raygpu/raytrace.slang) through a GPU backend. Anything unsupported
+ * returns false and RayRender carries on with the CPU tracer.
+ */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct _CRay;
+typedef struct _CRay CRay;
+
+/* Inputs that RayRender has already computed and that the GPU path needs. */
+struct RayGPURenderArgs {
+  unsigned int* image = nullptr; /* width * height, already supersampled */
+  size_t width = 0;
+  size_t height = 0;
+  int mag = 1;                   /* supersampling factor (antialias > 1) */
+  int oversample_cutoff = 0;     /* > 0 enables the edge oversampling pass */
+  int perspective = 0;
+  float front = 0.0F;
+  float back = 0.0F;
+  unsigned int background = 0;   /* packed background pixel */
+  unsigned int fore_mask = 0;
+  float bkrd_top[3] = {0.0F, 0.0F, 0.0F};
+  float bkrd_bottom[3] = {0.0F, 0.0F, 0.0F};
+  int bkrd_is_gradient = 0;
+  float ambient = 0.0F;
+  int ray_trace_mode = 0;
+  int n_light = 0;
+};
+
+/*
+ * Render on the GPU. Returns true when `args.image` holds the finished
+ * (still supersampled) image. Returns false, without touching the image,
+ * when the scene or settings need the CPU tracer or no GPU is usable.
+ */
+bool RayGPURender(CRay* I, const RayGPURenderArgs& args);
+
+/* Name of the GPU in use (empty if none was initialized). */
+std::string RayGPUDeviceName();
+
+namespace raygpu
+{
+
+/* GPU side records. Must match the structs in raygpu/raytrace.slang. */
+struct GPrim {
+  float a[4];
+  float b[4];
+  float c[4];
+  uint32_t d[4];
+};
+static_assert(sizeof(GPrim) == 64, "GPrim layout");
+
+struct GNode {
+  float bmin[4]; /* w = asfloat(first child / first prim) */
+  float bmax[4]; /* w = asfloat(prim count, 0 = inner node) */
+};
+static_assert(sizeof(GNode) == 32, "GNode layout");
+
+struct GShade {
+  float c1[4];
+  float c2[4];
+  float c3[4];
+  float nf[4];
+  float n0[4];
+  float n1[4];
+  float n2[4];
+  float v1[4];
+  float v2[4];
+};
+static_assert(sizeof(GShade) == 144, "GShade layout");
+
+struct GParams {
+  int32_t dims[4];
+  int32_t box[4];
+  int32_t flags[4];
+  int32_t flags2[4];
+  uint32_t words[4];
+  float view[4];
+  float clip[4];
+  float fudge[4];
+  float light[4];
+  float spec[4];
+  float lm0[4];
+  float lm1[4];
+  float lm2[4];
+  float shade0[4];
+  float shade1[4];
+  float shade2[4];
+  float fog[4];
+  float bkrd[4];
+  float edge[4];
+};
+static_assert(sizeof(GParams) == 19 * 16, "GParams layout");
+
+/* Axis aligned box per primitive, used by the BVH builder. */
+struct AABB {
+  float lo[3];
+  float hi[3];
+};
+
+/*
+ * Build a BVH over `boxes`. On return `nodes` holds the flattened tree
+ * (children of an inner node are adjacent, left at index `first`) and
+ * `order` maps leaf slots to input indices.
+ */
+void BuildBVH(const std::vector<AABB>& boxes, std::vector<GNode>& nodes,
+    std::vector<uint32_t>& order, int max_leaf = 4, int max_depth = 48);
+
+/* Everything one render hands to a backend. */
+struct Frame {
+  GParams params{};             /* pass 1 (dims[2] == 0) */
+  bool edge_pass = false;       /* run pass 2 with dims[2] == 1 */
+  std::vector<GPrim> cam_prims;
+  std::vector<GNode> cam_nodes;
+  std::vector<GPrim> light_prims; /* may be empty when shadows are off */
+  std::vector<GNode> light_nodes;
+  std::vector<GShade> shades;
+  unsigned int* image = nullptr;  /* output, width * height */
+  size_t width = 0, height = 0;
+};
+
+class Backend
+{
+public:
+  virtual ~Backend() = default;
+  virtual const std::string& deviceName() const = 0;
+  /* Runs the kernel. On failure returns false and fills `error`. */
+  virtual bool render(const Frame& frame, std::string& error) = 0;
+};
+
+/* Vulkan compute backend (also macOS through MoltenVK). nullptr if absent. */
+Backend* GetVulkanBackend(std::string& error);
+
+} // namespace raygpu
