@@ -78,12 +78,24 @@ partial shadows with `ray_transparency_shadows`.
 * `ray_trace_mode` 1 to 3 outlines (`ray_trace_color`, `ray_trace_gain`,
   `ray_trace_slope_factor`, `ray_trace_depth_factor`,
   `ray_trace_disco_factor`), with fog
+* interior color of clipped objects (`ray_interior_color`, global or per
+  object, including `atomic`; `ray_interior_mode`, `ray_interior_reflect`,
+  `ray_interior_shadows`, `ray_interior_texture`)
+* `ray_texture` 1 to 5 and `ray_texture_settings`. Modes 3 to 5 read
+  `CRay::Random`, a noise table every render refills with `rand()`, so even
+  two CPU renders differ unless the C library is seeded the same way first
+  (the tests call `srand(1)`). Mode 1 is random noise on both tracers.
+* `chromadepth` 1 and 2, `ray_blend_colors`
+
+Known differences: where clipped spheres or sticks overlap the front plane
+point, the CPU colors the interior after whichever primitive its voxel walk
+meets first, the GPU after the lowest primitive index. This only shows with
+`ray_interior_color atomic` or different per object interior colors.
 
 ## Falls back to the CPU
 
-labels, ellipsoids, `ray_texture`, color ramps, `ray_interior_color`, gradient or image backgrounds, chromadepth,
-`ray_blend_colors`, `ray_volume`, `ray_shadow_decay_factor`,
-`ray_clip_shadows`, big endian hosts.
+labels, ellipsoids, color ramps, gradient or image backgrounds, `ray_volume`,
+`ray_shadow_decay_factor`, `ray_clip_shadows`, big endian hosts.
 
 With `feedback enable, ray, details` PyMOL prints why a render went to the CPU,
 and with `blather` it prints GPU timings.

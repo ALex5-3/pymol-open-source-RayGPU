@@ -7,18 +7,33 @@ tracer and the images are identical. With a GPU the images may differ on a
 handful of silhouette and shadow edge pixels (float rounding).
 '''
 
+import ctypes
+import ctypes.util
+import os
+
 from pymol import cmd, testing
 
 W, H = 200, 150
 
 
+def _srand():
+    name = 'ucrtbase' if os.name == 'nt' else ctypes.util.find_library('c')
+    libc = ctypes.CDLL(name)
+    return lambda: libc.srand(1)
+
+
 @testing.requires_version('3.2')
 class TestRayGpu(testing.PyMOLTestCase):
 
-    def _compare(self, count=None):
+    def _compare(self, count=None, seed=False):
+        # ray_texture 3 to 5 read a noise table that every render refills
+        # with rand(), so seed it the same way before both renders
+        srand = _srand() if seed else (lambda: None)
         cmd.set('ray_gpu', 0)
+        srand()
         cpu = self.get_imagearray(width=W, height=H, ray=1)
         cmd.set('ray_gpu', 1)
+        srand()
         gpu = self.get_imagearray(width=W, height=H, ray=1)
         cmd.set('ray_gpu', 0)
         if count is None:
@@ -151,9 +166,107 @@ class TestRayGpu(testing.PyMOLTestCase):
         cmd.set('orthoscopic', 0)
         self._compare()
 
-    def testFallbackInteriorColor(self):
-        # ray_interior_color is not on the GPU yet: falls back, images identical
-        self._scene('surface')
-        cmd.set('ray_interior_color', 'red')
+    def _clipped(self, rep):
+        self._scene(rep)
         cmd.clip('slab', 4)
-        self._compare(count=0)
+
+    def testInteriorColorSurface(self):
+        # clipped surface: back faces show the interior color
+        self._clipped('surface')
+        cmd.set('ray_interior_color', 'red')
+        self._compare()
+
+    def testInteriorColorSpheresSticks(self):
+        # the front plane cuts through spheres, cylinders and sausages
+        for rep in ('spheres', 'sticks', 'cartoon'):
+            cmd.delete('all')
+            self._clipped(rep)
+            cmd.show('sticks')
+            cmd.set('ray_interior_color', 'blue')
+            self._compare()
+
+    def testInteriorColorPerspective(self):
+        self._clipped('spheres')
+        cmd.show('surface')
+        cmd.set('orthoscopic', 0)
+        cmd.set('ray_interior_color', 'green')
+        self._compare()
+
+    def testInteriorColorPerObject(self):
+        # object level ray_interior_color (CRay::CheckInterior)
+        self._clipped('surface')
+        cmd.show('spheres')
+        cmd.set('ray_interior_color', 'yellow', 'trp')
+        cmd.set('ray_interior_color', 'orange', 'tyr')
+        self._compare()
+
+    def testInteriorOptions(self):
+        self._clipped('surface')
+        cmd.show('sticks')
+        cmd.set('ray_interior_color', 'grey50')
+        cmd.set('ray_interior_shadows', 1)
+        cmd.set('ray_interior_reflect', 0.1)
+        self._compare()
+        cmd.set('ray_interior_mode', 2)
+        self._compare()
+        cmd.set('ray_interior_mode', 0)
+        cmd.set('ray_interior_texture', 5)
+        self._compare(seed=True)
+
+    def testInteriorTransparent(self):
+        self._clipped('surface')
+        cmd.show('sticks')
+        cmd.set('transparency', 0.4)
+        cmd.set('ray_interior_color', 'red')
+        self._compare()
+
+    def testTextures(self):
+        # ray_texture 2 to 5 are deterministic (3 to 5 use CRay::Random)
+        for rep in ('surface', 'spheres'):
+            cmd.delete('all')
+            self._scene(rep)
+            for mode in (2, 3, 4, 5):
+                cmd.set('ray_texture', mode)
+                self._compare(seed=True)
+
+    def testTexturePerspective(self):
+        self._scene('surface')
+        cmd.show('sticks')
+        cmd.set('orthoscopic', 0)
+        cmd.set('ray_texture', 4)
+        self._compare(seed=True)
+
+    def testTextureNoise(self):
+        # ray_texture 1 adds random noise (rand() on the CPU), so pixels
+        # differ, but the images must stay alike on average
+        self._scene('surface')
+        cmd.set('ray_texture', 1)
+        cmd.set('ray_gpu', 0)
+        cpu = self.get_imagearray(width=W, height=H, ray=1).astype(float)
+        cmd.set('ray_gpu', 1)
+        gpu = self.get_imagearray(width=W, height=H, ray=1).astype(float)
+        cmd.set('ray_gpu', 0)
+        self.assertLess(abs(cpu.mean() - gpu.mean()), 1.0)
+        self.assertLess(abs(cpu - gpu).mean(), 6.0)
+
+    def testInteriorAtomic(self):
+        # where clipped spheres overlap, the CPU picks the interior color by
+        # its voxel map order, the GPU by primitive index: compare loosely
+        self._clipped('spheres')
+        cmd.show('surface')
+        cmd.set('ray_interior_color', 'atomic')
+        self._compare(count=W * H // 20)
+
+    def testChromadepth(self):
+        self._scene('surface')
+        cmd.show('sticks')
+        for mode in (1, 2):
+            cmd.set('chromadepth', mode)
+            self._compare()
+
+    def testBlendColors(self):
+        self._scene('sticks')
+        cmd.bg_color('black')
+        cmd.set('ray_blend_colors', 1)
+        cmd.set('ray_blend_red', 0.3)
+        self._compare()

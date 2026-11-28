@@ -68,6 +68,7 @@ struct GShade {
   float4 n2;
   float4 v1;      // triangle vertices 1 and 2 (vertex 0 is in GPrim.a)
   float4 v2;
+  float4 ic;      // interior color, w = ray_texture mode (CPrimitive wobble)
 };
 
 // One directional light (CPU Basis[2 + i]).
@@ -103,6 +104,16 @@ struct Params {
   float4 trans1;    // trans_spec_scale, trans_oblique, oblique_power, trans_cutoff
   float4 post0;     // outline pass: slope_f, depth_f, disco_f, fog (clamped to 1)
   int4   post1;     // outline pass: ray_trace_mode, trace_word, fog_flag, unused
+  int4   inter0;    // check_interior, ray_interior_mode, ray_interior_shadows,
+                    // ray_interior_texture (-1 = the primitive's own)
+  int4   inter1;    // interior color source (0 fixed, 1 atomic, 2 primitive),
+                    // chromadepth, ray_blend_colors, unused
+  float4 inter_color;
+  float4 inter_normal;
+  float4 wobble;    // ray_texture_settings
+  float4 blend;     // ray_blend_red, green, blue, unused
+  float4 mv[3];     // ModelView rows (m0 m1 m2 m12), (m4 m5 m6 m13), (m8 m9 m10 m14)
+  float4 rnd[64];   // CRay::Random (256 values), the ray_texture noise table
 };
 
 [[vk::binding(0, 0)]] cbuffer ParamsBlock { Params P; };
@@ -497,8 +508,9 @@ bool cone_line_to_sphere_capped(float3 base, float3 ray, float3 p0, float3 dir,
 
 bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fudge1,
                     out float dist, out float tri1, out float tri2,
-                    out float3 sph)
+                    out float3 sph, out float hit_r2)
 {
+  hit_r2 = 0.0;
   dist = 0.0;
   tri1 = 0.0;
   tri2 = 0.0;
@@ -550,6 +562,7 @@ bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fud
   float oppSq = zline_clip_point(base, center, alongSq, radius);
   if (!(oppSq <= r2))
     return false;
+  hit_r2 = r2;
   dist = sqrt1(alongSq) - sqrt1(r2 - oppSq);
   sph = center;
   if (type != PRIM_SPHERE && pr.b.w > kR_SMALL4)
@@ -783,6 +796,38 @@ bool intersect_prim_ray(GPrim pr, float3 base, float3 ray, float fudge0, float f
   return true;
 }
 
+// Is the front plane point 'vt' inside the primitive? FrontToInteriorSphere
+// (sausages, clamped to the segment) and FrontToInteriorSphereCapped
+// (cylinders and cones, nothing past the ends) from Basis.cpp. 'r2' is the
+// squared radius the CPU passes: the cone's radius at the hit for
+// orthoscopic rays, the start radius otherwise.
+bool front_interior(GPrim pr, float3 vt, float r2)
+{
+  uint type = pr.d.x;
+  if (type == PRIM_SPHERE) {
+    float3 d = vt - pr.a.xyz;
+    return dot(d, d) < r2;
+  }
+  if (type == PRIM_TRIANGLE)
+    return false;
+  float3 p = pr.a.xyz;
+  float3 dir = pr.b.xyz;
+  float3 intra = p - vt;
+  float3 intra_p = intra - dir * dot(intra, dir);
+  intra_p = vt + intra_p;
+  float3 axis = p - intra_p;
+  float axial = -dot(axis, dir);
+  if (type == PRIM_SAUSAGE) {
+    axial = clamp(axial, 0.0, pr.b.w);
+  } else if ((axial < 0.0) || (axial > pr.b.w)) {
+    return false;
+  }
+  float3 sphere = dir * axial + p;
+  float3 d = sphere - vt;
+  float dsq = dot(d, d);
+  return (type == PRIM_SAUSAGE) ? (dsq <= r2) : (dsq < r2);
+}
+
 // BVH traversal. Nodes are visited front (largest z) first, and a node is
 // skipped when everything in it lies behind the current nearest hit or
 // in front of the near clipping plane.
@@ -793,6 +838,7 @@ struct Hit {
   float tri1;
   float tri2;
   float3 sph;
+  bool interior;  // the front plane point lies inside prim 'index'
 };
 
 // Slab test of a ray against a node box; returns the entry distance or
@@ -830,7 +876,7 @@ bool sausage_excluded(GPrim pr, float dist, float excl_trans)
 // front <= dist <= back, where front moves to the previous hit on later
 // passes through transparent surfaces.
 Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
-                        float excl_trans)
+                        float excl_trans, bool check_interior)
 {
   Hit h;
   h.index = -1;
@@ -838,6 +884,9 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
   h.tri1 = 0.0;
   h.tri2 = 0.0;
   h.sph = float3(0.0, 0.0, 0.0);
+  h.interior = false;
+  float3 vt = float3(base.x, base.y, base.z - front);
+  uint iindex = 0xFFFFFFFFu;  // index of the chosen interior primitive
 
   float back = P.clip.y;
 
@@ -877,17 +926,33 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
       GPrim pr = camPrims[first + k];
       if (primary_skip(pr, except1, except2))
         continue;
-      float dist, t1, t2;
+      float dist, t1, t2, hr2;
       float3 sph;
-      if (!intersect_prim(pr, base, true, P.fudge.x, P.fudge.y, dist, t1, t2, sph))
+      if (!intersect_prim(pr, base, true, P.fudge.x, P.fudge.y, dist, t1, t2, sph, hr2))
         continue;
-      if ((dist < h.dist) && (dist >= front) && (dist <= back) &&
-          !sausage_excluded(pr, dist, excl_trans)) {
+      if (!(dist < h.dist))
+        continue;
+      if ((dist >= front) && (dist <= back)) {
+        if (!sausage_excluded(pr, dist, excl_trans)) {
+          h.index = int(first + k);
+          h.dist = dist;
+          h.tri1 = t1;
+          h.tri2 = t2;
+          h.sph = sph;
+        }
+      } else if (check_interior && (pr.d.y < iindex) && front_interior(pr, vt, hr2)) {
+        // the ray starts inside a clipped primitive, so no surface hit can
+        // be closer. When several overlap there, the CPU takes the first one
+        // its voxel walk meets; the lowest primitive index is the closest
+        // match without the voxel map (only atomic or per object interior
+        // colors can tell them apart).
+        iindex = pr.d.y;
         h.index = int(first + k);
-        h.dist = dist;
-        h.tri1 = t1;
-        h.tri2 = t2;
+        h.dist = front;
+        h.tri1 = 0.0;
+        h.tri2 = 0.0;
         h.sph = sph;
+        h.interior = true;
       }
     }
   }
@@ -898,7 +963,7 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
 // unit direction 'ray', hits accepted for 0 <= dist <= back_dist
 // (BasisHitPerspective).
 Hit trace_primary_persp(float3 base, float3 ray, float back_dist, int except1,
-                        int except2, float excl_trans)
+                        int except2, float excl_trans, bool check_interior)
 {
   Hit h;
   h.index = -1;
@@ -906,6 +971,8 @@ Hit trace_primary_persp(float3 base, float3 ray, float back_dist, int except1,
   h.tri1 = 0.0;
   h.tri2 = 0.0;
   h.sph = float3(0.0, 0.0, 0.0);
+  h.interior = false;
+  uint iindex = 0xFFFFFFFFu;
 
   float3 inv = float3(1.0 / ray.x, 1.0 / ray.y, 1.0 / ray.z);
 
@@ -944,13 +1011,25 @@ Hit trace_primary_persp(float3 base, float3 ray, float back_dist, int except1,
       float3 sph;
       if (!intersect_prim_ray(pr, base, ray, P.fudge.x, P.fudge.y, dist, t1, t2, sph))
         continue;
-      if ((dist < h.dist) && (dist >= 0.0) && (dist <= back_dist) &&
-          !sausage_excluded(pr, dist, excl_trans)) {
+      if (!(dist < h.dist))
+        continue;
+      if ((dist >= 0.0) && (dist <= back_dist)) {
+        if (!sausage_excluded(pr, dist, excl_trans)) {
+          h.index = int(first + k);
+          h.dist = dist;
+          h.tri1 = t1;
+          h.tri2 = t2;
+          h.sph = sph;
+        }
+      } else if (check_interior && (dist <= back_dist) && (pr.d.y < iindex) &&
+                 front_interior(pr, base, pr.a.w * pr.a.w)) {
+        iindex = pr.d.y;
         h.index = int(first + k);
-        h.dist = dist;
-        h.tri1 = t1;
-        h.tri2 = t2;
+        h.dist = 0.0;
+        h.tri1 = 0.0;
+        h.tri2 = 0.0;
         h.sph = sph;
+        h.interior = true;
       }
     }
   }
@@ -993,9 +1072,9 @@ float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
       if (pr.d.y == exclude)
         continue;
       float ptrans = prim_trans(pr);
-      float dist, t1, t2;
+      float dist, t1, t2, hr2;
       float3 sph;
-      if (!intersect_prim(pr, base, false, P.fudge.x, P.fudge.y, dist, t1, t2, sph))
+      if (!intersect_prim(pr, base, false, P.fudge.x, P.fudge.y, dist, t1, t2, sph, hr2))
         continue;
       if (!(dist > -kR_SMALL4))
         continue;
@@ -1051,6 +1130,150 @@ float3 project_triangle(float3 impact, float3 surfnormal, float tri1, float tri2
   return impact;
 }
 
+// ---------------------------------------------------------------------------
+// ray_texture: RayReflectAndTexture's normal perturbations (CPrimitive wobble)
+
+// cos with an explicit range reduction (Cody-Waite) and a polynomial
+// (Cephes cosf/sinf), so every GPU gets close to the CPU's double precision
+// cos. The texture noise indexes a table with cos * 256, so the driver's
+// own cos (only about 1e-4 accurate on some GPUs) would pick other entries.
+float cos_precise(float x)
+{
+  float k = round(x * 0.63661977236758134);   // 2 / pi
+  float r = x - k * 1.5703125;
+  r = r - k * 4.837512969970703125e-4;
+  r = r - k * 7.54978995489188216e-8;
+  float z = r * r;
+  float c = ((2.443315711809948e-5 * z - 1.388731625493765e-3) * z +
+             4.166664568298827e-2) * z * z - 0.5 * z + 1.0;
+  float s = ((-1.9515295891e-4 * z + 8.3321608736e-3) * z -
+             1.6666654611e-1) * z * r + r;
+  int q = int(k - 4.0 * floor(k * 0.25));     // k mod 4, also for k < 0
+  if (q == 0)
+    return c;
+  if (q == 1)
+    return -s;
+  if (q == 2)
+    return -c;
+  return s;
+}
+
+float rnd_at(int i)
+{
+  i = i & 0xFF;
+  return P.rnd[i >> 2][i & 3];
+}
+
+// RayApplyMatrixInverse33: camera space point to model space
+float3 mv_inverse(float3 v)
+{
+  float p0 = v.x - P.mv[0].w;
+  float p1 = v.y - P.mv[1].w;
+  float p2 = v.z - P.mv[2].w;
+  return float3(P.mv[0].x * p0 + P.mv[0].y * p1 + P.mv[0].z * p2,
+                P.mv[1].x * p0 + P.mv[1].y * p1 + P.mv[1].z * p2,
+                P.mv[2].x * p0 + P.mv[2].y * p1 + P.mv[2].z * p2);
+}
+
+// RayTransformNormals33: model space normal to camera space, renormalized
+float3 mv_normal(float3 n)
+{
+  return normalize_safe(float3(
+      P.mv[0].x * n.x + P.mv[1].x * n.y + P.mv[2].x * n.z,
+      P.mv[0].y * n.x + P.mv[1].y * n.y + P.mv[2].y * n.z,
+      P.mv[0].z * n.x + P.mv[1].z * n.y + P.mv[2].z * n.z));
+}
+
+uint hash_u(uint x)
+{
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
+float rand01(inout uint state)
+{
+  state = hash_u(state);
+  return float(state >> 8) * (1.0 / 16777216.0);
+}
+
+float3 apply_texture(int mode, float3 sn, float3 impact, uint seed)
+{
+  float3 tp = P.wobble.xyz;
+  if (mode == 1) {
+    // scatter3f: random noise (the CPU uses rand(), so it never repeats)
+    uint st = seed;
+    float3 r = float3(0.5 - rand01(st), 0.5 - rand01(st), 0.5 - rand01(st));
+    r = normalize_safe(r) * tp.x;
+    return normalize_safe(r + sn);
+  }
+  if (mode == 2) {
+    // wiggle3f, on camera space coordinates
+    float3 q = float3(cos_precise((impact.x + impact.y + impact.z) * tp.y),
+                      cos_precise((impact.x - impact.y + impact.z) * tp.y),
+                      cos_precise((impact.x + impact.y - impact.z) * tp.y));
+    return normalize_safe(q * tp.x + sn);
+  }
+  if (mode < 3 || mode > 5)
+    return sn;
+
+  float3 v = mv_inverse(impact);
+  float3 n;
+  if (mode == 3) {
+    n = float3(cos_precise((v.x + v.y + v.z) * tp.y),
+               cos_precise((v.x - v.y + v.z) * tp.y),
+               cos_precise((v.x + v.y - v.z) * tp.y));
+    n = mv_normal(n) * tp.x;
+    sn = normalize_safe(n + sn);
+    // the CPU falls through into mode 4 here
+  }
+  if (mode == 3 || mode == 4) {
+    n.x = rnd_at(int(cos_precise(v.x * tp.y) * 256.0 * tp.z));
+    n.y = rnd_at(int(cos_precise(v.y * tp.y) * 256.0 * tp.z + 96.0));
+    n.z = rnd_at(int(cos_precise(v.z * tp.y) * 256.0 * tp.z + 148.0));
+  } else {
+    float s1 = tp.y;
+    // first group: the offset is added before the cast to int
+    n.x = rnd_at(int(v.x * s1)) + rnd_at(int(v.y * s1 + 20.0)) +
+          rnd_at(int(v.z * s1 + 40.0));
+    n.y = rnd_at(int(-v.x * s1 + 90.0)) + rnd_at(int(v.y * s1 + 100.0)) +
+          rnd_at(int(-v.z * s1 + 120.0));
+    n.z = rnd_at(int(v.x * s1 + 200.0)) + rnd_at(int(-v.y * s1 + 70.0)) +
+          rnd_at(int(v.z * s1 + 30.0));
+    // the other groups add it after the cast
+
+    n.x += rnd_at(int((v.x - v.y) * s1)) + rnd_at(int((v.y - v.z) * s1) + 20) +
+           rnd_at(int((v.z - v.x) * s1) + 40);
+    n.y += rnd_at(int((v.x + v.y) * s1) + 10) + rnd_at(int((v.y + v.z) * s1) + 90) +
+           rnd_at(int((v.z + v.x) * s1) + 30);
+    n.z += rnd_at(int((-v.x + v.y) * s1) + 220) + rnd_at(int((-v.y + v.z) * s1) + 20) +
+           rnd_at(int((-v.z + v.x) * s1) + 50);
+
+    int a = int((v.x + v.y + v.z) * s1);
+    int b = int((-v.x - v.y + v.z) * s1);
+    int c = int((v.x + v.y - v.z) * s1);
+    n.x += rnd_at(a + 5) + rnd_at(a + 25) + rnd_at(a + 46);
+    n.y += rnd_at(b + 90) + rnd_at(b + 45) + rnd_at(b + 176);
+    n.z += rnd_at(c + 192) + rnd_at(c + 223) + rnd_at(c + 250);
+  }
+  n = mv_normal(n) * tp.x;
+  return normalize_safe(n + sn);
+}
+
+// Interior color source (ray_interior_color): fixed, atomic or the
+// primitive's own interior color (per object setting)
+float3 interior_fc(GShade s)
+{
+  if (P.inter1.x == 0)
+    return P.inter_color.xyz;
+  if (P.inter1.x == 1)
+    return s.c1.xyz;
+  return s.ic.xyz;
+}
+
 uint pack_rgba(float4 fc, bool opaque)
 {
   uint cc0 = uint(max(fc.x, 0.0) * 255.0);
@@ -1069,8 +1292,10 @@ uint pack_rgba(float4 fc, bool opaque)
 // Returns the color (rgb, alpha) before packing. Also returns the hit's
 // transparency, surface normal and impact point, and updates ffact and
 // first_excess like the CPU does across passes.
-float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
-                 inout float first_excess, inout float ffact,
+// An interior hit (h.interior on entry, or a back face found here) moves
+// h.dist to the front plane, like the CPU does with r1.dist.
+float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
+                 uint seed, inout float first_excess, inout float ffact,
                  out float trans, out float3 sn, out float3 impact)
 {
   GPrim pr = camPrims[h.index];
@@ -1089,12 +1314,26 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
   if ((trans != 0.0) && (P.flags4.w != 0))
     trans = pow(trans, inv_trans_cont);
 
+  int wobble = int(s.ic.w);
+  int interior_wobble = (P.inter0.w >= 0) ? P.inter0.w : wobble;
+  // where an interior hit sits: the front plane point of this ray
+  float3 front_point = persp ? base : float3(base.x, base.y, base.z - front);
+  bool interior = h.interior;
+
   impact = base + ray * h.dist;
   if (!persp)
     impact = float3(base.x, base.y, base.z - h.dist);
   float3 fc;
-  float flat_dotgle;
+  float flat_dotgle = 0.0;
+  float dotgle;
 
+  if (interior) {
+    // the ray starts inside a clipped primitive
+    impact = front_point;
+    sn = apply_texture(interior_wobble, P.inter_normal.xyz, impact, seed);
+    dotgle = persp ? -dot(ray, sn) : sn.z;
+    fc = interior_fc(s);
+  } else {
   if (type == PRIM_TRIANGLE) {
     float w2 = 1.0 - (h.tri1 + h.tri2);
     fc = (s.c2.xyz * h.tri1) + (s.c3.xyz * h.tri2) + (s.c1.xyz * w2);
@@ -1110,9 +1349,13 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
                                 s.nf.xyz, s.n0.xyz, s.n1.xyz, s.n2.xyz,
                                 P.fudge.w);
     }
+    if (wobble != 0)
+      sn = apply_texture(wobble, sn, impact, seed);
     flat_dotgle = persp ? -dot(ray, s.nf.xyz) : s.nf.z;
   } else {
     sn = normalize_safe(impact - h.sph);
+    if (wobble != 0)
+      sn = apply_texture(wobble, sn, impact, seed);
     if (type == PRIM_SPHERE)
       fc = s.c1.xyz;
     else
@@ -1138,11 +1381,24 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
   }
 
   // RayReflectAndTexture: dotgle = dot(dir, normal); the tracer negates it
-  float dotgle = persp ? -dot(ray, sn) : sn.z;
-  if ((flat_dotgle < 0.0) && two_sided) {
+  dotgle = persp ? -dot(ray, sn) : sn.z;
+  if ((flat_dotgle < 0.0) && !two_sided && (P.inter0.x != 0) &&
+      (P.inter0.y != 2)) {
+    // looking at a back face: color it as the interior, on the front plane
+    interior = true;
+    h.interior = true;
+    impact = front_point;
+    sn = apply_texture(interior_wobble, P.inter_normal.xyz, impact, seed);
+    dotgle = persp ? -dot(ray, sn) : sn.z;
+    fc = interior_fc(s);
+  }
+  if ((flat_dotgle < 0.0) && !interior && two_sided) {
     dotgle = -dotgle;
     sn = -sn;
   }
+  } // not a primary interior hit
+  if (interior)
+    h.dist = persp ? 0.0 : front;
 
   float power = P.shade1.x;
   float reflect_power = P.shade1.y;
@@ -1173,7 +1429,7 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
     for (int li = 0; li < n_lights; li++) {
       GLight L = lights[li];
       lit = 1.0;
-      if (P.flags.x != 0 && L.off.z != 0u) {
+      if (P.flags.x != 0 && L.off.z != 0u && (!interior || P.inter0.z != 0)) {
         float3 sbase = mul_light(L, impact);
         sbase.z -= P.fudge.z;
         lit = trace_shadow(sbase, sid, L.off.x, L.off.y);
@@ -1204,6 +1460,20 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
         }
       }
     }
+  }
+
+  if ((n_basis >= 3) && (P.inter1.y > 0)) {
+    // chromadepth: color by depth, from blue (far) to red (near); like the
+    // CPU, only for lit primitives with at least one light
+    float d = -(impact.z + front) / (P.clip.y - front);
+    float hh = clamp(d * 1.5 - 0.25, 0.0, 1.0);
+    float hue6 = 4.0 * hh;
+    float3 rgb = float3(abs(hue6 - 3.0) - 1.0, 2.0 - abs(hue6 - 2.0),
+                        2.0 - abs(hue6 - 4.0));
+    rgb = clamp(rgb, 0.0, 1.0);
+    if (P.inter1.y == 2)
+      rgb *= 0.30 * fc.x + 0.59 * fc.y + 0.11 * fc.z;
+    fc = rgb;
   }
 
   float ambient = P.shade0.x;
@@ -1307,6 +1577,17 @@ uint blend_layers(uint pixel, uint last_pixel, bool hit, float mix_in, bool opaq
   return (cc[0] << 24) | (cc[1] << 16) | (cc[2] << 8) | cc[3];
 }
 
+// ray_blend_colors: raise each channel to the blended level of the others
+uint blend_colors(uint w)
+{
+  float3 fc = float3(float(w & 0xFFu), float((w >> 8) & 0xFFu), float((w >> 16) & 0xFFu));
+  float3 part = P.blend.xyz * fc;
+  float3 lo = float3(max(part.y, part.z), max(part.x, part.z), max(part.y, part.x));
+  fc = max(fc, lo);
+  uint3 cc = min(uint3(fc), uint3(255u, 255u, 255u));
+  return (w & 0xFF000000u) | (cc.z << 16) | (cc.y << 8) | cc.x;
+}
+
 // Trace and shade one sample, following primary rays through transparent
 // surfaces like the RayTraceThread pass loop. Returns the packed pixel.
 // 'missWord' is what a miss produces (background for the main pass, 0 for
@@ -1324,6 +1605,7 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
   bool trans_cont_flag = (P.flags4.w != 0);
   float trans_cont = P.trans0.x;
   float front = P.clip.x;
+  bool check_interior = (P.inter0.x != 0);
 
   float3 base;
   float3 ray;
@@ -1353,11 +1635,16 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
       if (pass > 0)
         base = nudge + base;
       float back_dist = -(P.clip.y + base.z) / ray.z;
-      h = trace_primary_persp(base, ray, back_dist, except1, except2, excl_trans);
+      h = trace_primary_persp(base, ray, back_dist, except1, except2, excl_trans,
+                              check_interior && (pass == 0));
     } else {
-      h = trace_primary_ortho(base, new_front, except1, except2, excl_trans);
+      h = trace_primary_ortho(base, new_front, except1, except2, excl_trans,
+                              check_interior && (pass == 0));
     }
     bool hit = (h.index >= 0);
+    // BasisHitPerspective reports an interior hit without a hit index, so
+    // the CPU stops after shading it
+    bool persp_interior = persp && h.interior;
     bool pixel_flag = false;
     float4 outc = float4(0.0, 0.0, 0.0, 0.0);
     float trans = 0.0;
@@ -1368,7 +1655,11 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
       pixel_flag = true;
       if (!persp)
         new_front = h.dist;
-      outc = shade_hit(h, base, ray, persp, pass, first_excess, ffact, trans, sn, impact);
+      uint seed = hash_u(asuint(bx) ^ hash_u(asuint(by) ^ hash_u(uint(pass) + 0x9e3779b9u)));
+      outc = shade_hit(h, base, ray, persp, pass, seed, first_excess, ffact,
+                       trans, sn, impact);
+      if (persp_interior)
+        hit = false;
     } else if (pass > 0) {
       // hit nothing on a later pass (or ran out of passes): background
       hit = false;
@@ -1437,6 +1728,8 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     except2 = except1;
     except1 = int(pr.d.y);
   }
+  if (P.inter1.z != 0)
+    pixel = blend_colors(pixel);
   return pixel;
 }
 
