@@ -44,6 +44,7 @@ Z* -------------------------------------------------------------------
 #include"Parse.h"
 #include "Feedback.h"
 #include "Util2.h"
+#include "RayGPU.h"
 
 #ifdef _PYMOL_OPENVR
 #include"OpenVRMode.h"
@@ -2623,6 +2624,11 @@ void SettingGenerateSideEffects(PyMOLGlobals * G, int index, const char *sele, i
     ExecutiveInvalidateRep(G, inv_sele, cRepSphere, cRepInvRep);
     ExecutiveInvalidateRep(G, inv_sele, cRepEllipsoid, cRepInvRep);
     SceneChanged(G);
+    break;
+  case cSetting_ray_gpu:
+    /* set up the GPU now, in the background, rather than on the first ray */
+    if (SettingGetGlobal_i(G, cSetting_ray_gpu))
+      RayGPUPrewarm();
     break;
   case cSetting_ray_trace_mode:        /* affects loop quality */
     G->ShaderMgr->Set_Reload_Bits(RELOAD_VARIABLES);
