@@ -173,4 +173,8 @@ Backend* GetVulkanBackend(std::string& error, double* waited_ms = nullptr,
  * already started). PYMOL_RAY_GPU_PREWARM=0 turns this off. */
 void StartVulkanBackendInit();
 
+/* Release the Vulkan device and instance (waits for a running init). Later
+ * GetVulkanBackend calls return nullptr. */
+void ShutdownVulkanBackend();
+
 } // namespace raygpu
