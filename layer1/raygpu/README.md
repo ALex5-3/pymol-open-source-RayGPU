@@ -46,6 +46,25 @@ read back.
    same trace. `PYMOL_RAY_GPU_ANTI=0` leaves that fold to the CPU, for
    comparing the two.
 
+Each kernel step runs as its own pipeline, built from the same SPIR-V with
+specialization constants: the step number, and for the steps that trace
+rays (pass 1 and the edge samples) the set of features the scene uses
+(primitive types present, transparency, interior color, `ray_texture`,
+lights and shadows, orthoscopic or perspective camera, chromadepth and
+`ray_blend_colors`). The driver then compiles each pipeline without the code
+it can never run, so a simple scene does not pay, in registers and spilling
+to scratch memory, for labels, ellipsoids or transparency it does not have.
+Pipelines are built on first use and kept for the session (and in the
+pipeline cache file, see Startup). The background setup already builds the
+image space steps and the tracing steps of a default scene (orthoscopic,
+lights with shadows, spheres, sticks and cartoon). The images are the same
+as with one generic kernel: `PYMOL_RAY_GPU_SPECIALIZE=0` uses that generic
+kernel for every step, and `testing/raygpu_profile/specialize_check.py`
+renders a set of feature scenes both ways and checks they are byte
+identical. A few multiply-adds are marked `precise` so the compiler cannot
+fuse them differently in the smaller kernels. With `blather` the stats line
+names the feature bits of the render and how many pipelines it had to build.
+
 The tracing passes (pass 1 and the edge pass) run in bands of rows, one GPU
 submission each, so no single call runs long enough for a driver watchdog to
 reset the GPU (Windows TDR, about 2 s). The first band holds about 65k

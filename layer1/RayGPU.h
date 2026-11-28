@@ -181,6 +181,23 @@ struct Frame {
    * that. 0 = no antialias step, read back `image`. */
   int anti_mag = 0;
   unsigned int* anti_image = nullptr;
+  /* FEAT_* bits of what the tracing steps may meet (see raytrace.slang).
+   * The backend builds their pipelines with only that code, and keeps one
+   * per set of features. All bits = the generic kernel. */
+  uint32_t features = 0xFFFFFFFFu;
+};
+
+/* Feature bits of Frame::features, the SC_FEATURES specialization constant
+ * of raytrace.slang. Bits 1 to 7 are the primitive types (1 << cPrim*). */
+enum : uint32_t {
+  FEAT_TRANS = 0x100u,
+  FEAT_INTERIOR = 0x200u,
+  FEAT_TEXTURE = 0x400u,
+  FEAT_LIGHTS = 0x800u,
+  FEAT_SHADOWS = 0x1000u,
+  FEAT_ORTHO = 0x2000u,
+  FEAT_PERSP = 0x4000u,
+  FEAT_COLOR_FX = 0x8000u,
 };
 
 class Backend
