@@ -97,7 +97,24 @@ struct BVHInput {
   const std::vector<float>& cen;
   std::vector<uint32_t>& order; /* tasks touch disjoint ranges only */
   int max_leaf, max_depth;
+  unsigned threads; /* helpers for the bounds and bins of big ranges */
 };
+
+/* Run fn(chunk, begin, end) over [begin, end) in `chunks` pieces. */
+template <typename F>
+void ChunkRun(uint32_t begin, uint32_t end, unsigned chunks, F fn)
+{
+  const uint32_t step = (end - begin + chunks - 1) / chunks;
+  std::vector<std::thread> pool;
+  for (unsigned c = 1; c < chunks; ++c) {
+    const uint32_t b = begin + c * step, e = std::min(end, b + step);
+    if (b < e)
+      pool.emplace_back([&fn, c, b, e]() { fn(c, b, e); });
+  }
+  fn(0u, begin, std::min(end, begin + step));
+  for (auto& t : pool)
+    t.join();
+}
 
 /* Build the subtree of `root`. Children with more than `share_above`
  * primitives go to `share` (when set), the rest are built here. */
@@ -114,24 +131,55 @@ void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
   stack.push_back(root);
 
   constexpr int NBIN = 16;
+  constexpr uint32_t kChunkedRange = 65536;
 
   while (!stack.empty()) {
     BVHTask t = stack.back();
     stack.pop_back();
 
+    /* big ranges (top of the tree) compute bounds and bins in chunks on
+     * helper threads; min, max and counts do not depend on the order, so
+     * the split is the same */
+    const unsigned chunks = (t.end - t.begin >= kChunkedRange && in.threads > 1)
+                                ? std::min<unsigned>(in.threads, 16) : 1;
     float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
     float clo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float chi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (uint32_t i = t.begin; i < t.end; ++i) {
-      const AABB& b = boxes[order[i]];
-      const float* c = &cen[3 * order[i]];
-      for (int k = 0; k < 3; ++k) {
-        lo[k] = std::min(lo[k], b.lo[k]);
-        hi[k] = std::max(hi[k], b.hi[k]);
-        clo[k] = std::min(clo[k], c[k]);
-        chi[k] = std::max(chi[k], c[k]);
+    auto bounds = [&](uint32_t b0, uint32_t b1, float* l, float* h, float* cl, float* ch) {
+      for (uint32_t i = b0; i < b1; ++i) {
+        const AABB& b = boxes[order[i]];
+        const float* c = &cen[3 * order[i]];
+        for (int k = 0; k < 3; ++k) {
+          l[k] = std::min(l[k], b.lo[k]);
+          h[k] = std::max(h[k], b.hi[k]);
+          cl[k] = std::min(cl[k], c[k]);
+          ch[k] = std::max(ch[k], c[k]);
+        }
       }
+    };
+    if (chunks <= 1) {
+      bounds(t.begin, t.end, lo, hi, clo, chi);
+    } else {
+      std::vector<float> part(12 * chunks);
+      for (unsigned c = 0; c < chunks; ++c)
+        for (int k = 0; k < 3; ++k) {
+          part[12 * c + k] = FLT_MAX;
+          part[12 * c + 3 + k] = -FLT_MAX;
+          part[12 * c + 6 + k] = FLT_MAX;
+          part[12 * c + 9 + k] = -FLT_MAX;
+        }
+      ChunkRun(t.begin, t.end, chunks, [&](unsigned c, uint32_t b0, uint32_t b1) {
+        float* q = &part[12 * c];
+        bounds(b0, b1, q, q + 3, q + 6, q + 9);
+      });
+      for (unsigned c = 0; c < chunks; ++c)
+        for (int k = 0; k < 3; ++k) {
+          lo[k] = std::min(lo[k], part[12 * c + k]);
+          hi[k] = std::max(hi[k], part[12 * c + 3 + k]);
+          clo[k] = std::min(clo[k], part[12 * c + 6 + k]);
+          chi[k] = std::max(chi[k], part[12 * c + 9 + k]);
+        }
     }
 
     GNode& node = nodes[t.node];
@@ -173,14 +221,33 @@ void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
         int b = (int) ((cen[3 * prim + axis] - clo[axis]) * scale);
         return std::min(std::max(b, 0), NBIN - 1);
       };
-      for (uint32_t i = t.begin; i < t.end; ++i) {
-        Bin& bn = bins[bin_of(order[i])];
-        const AABB& b = boxes[order[i]];
-        for (int k = 0; k < 3; ++k) {
-          bn.lo[k] = std::min(bn.lo[k], b.lo[k]);
-          bn.hi[k] = std::max(bn.hi[k], b.hi[k]);
+      auto fill = [&](uint32_t b0, uint32_t b1, Bin* bs) {
+        for (uint32_t i = b0; i < b1; ++i) {
+          Bin& bn = bs[bin_of(order[i])];
+          const AABB& b = boxes[order[i]];
+          for (int k = 0; k < 3; ++k) {
+            bn.lo[k] = std::min(bn.lo[k], b.lo[k]);
+            bn.hi[k] = std::max(bn.hi[k], b.hi[k]);
+          }
+          bn.n++;
         }
-        bn.n++;
+      };
+      if (chunks <= 1) {
+        fill(t.begin, t.end, bins);
+      } else {
+        std::vector<Bin> part((size_t) NBIN * chunks);
+        ChunkRun(t.begin, t.end, chunks, [&](unsigned c, uint32_t b0, uint32_t b1) {
+          fill(b0, b1, &part[(size_t) NBIN * c]);
+        });
+        for (unsigned c = 0; c < chunks; ++c)
+          for (int i = 0; i < NBIN; ++i) {
+            const Bin& q = part[(size_t) NBIN * c + i];
+            for (int k = 0; k < 3; ++k) {
+              bins[i].lo[k] = std::min(bins[i].lo[k], q.lo[k]);
+              bins[i].hi[k] = std::max(bins[i].hi[k], q.hi[k]);
+            }
+            bins[i].n += q.n;
+          }
       }
       auto area = [](const float* l, const float* h) {
         float dx = h[0] - l[0], dy = h[1] - l[1], dz = h[2] - l[2];
@@ -284,7 +351,9 @@ void BuildBVH(const std::vector<AABB>& boxes, std::vector<GNode>& nodes,
   /* splits never leave a side empty, so there are at most n leaves */
   nodes.assign(n > 1 ? 2 * (size_t) n - 1 : 1, GNode{});
   std::atomic<uint32_t> next_node{1};
-  BVHInput in{boxes, cen, order, max_leaf, max_depth};
+  if (!threads)
+    threads = BVHThreads();
+  BVHInput in{boxes, cen, order, max_leaf, max_depth, threads};
   const BVHTask root{0, 0, n, 0};
 
   if (!threads)
@@ -363,13 +432,10 @@ static void box_point(AABB& b, const float* p, float pad)
  * Pack every primitive of one basis (camera or light space) into GPU records
  * and boxes. Returns false on a primitive type the kernel does not know.
  */
-static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
-    std::vector<GPrim>& prims, std::vector<AABB>& boxes)
+static bool PackBasisRange(CRay* I, const CBasis* B, bool camera, bool perspective,
+    std::vector<GPrim>& prims, std::vector<AABB>& boxes, int a0, int a1)
 {
-  const int n = I->NPrimitive;
-  prims.resize(n);
-  boxes.resize(n);
-  for (int a = 0; a < n; ++a) {
+  for (int a = a0; a < a1; ++a) {
     const CPrimitive* prm = I->Primitive + a;
     const int vert = prm->vert;
     const float* v = B->Vertex + 3 * vert;
@@ -484,6 +550,33 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
   return true;
 }
 
+/* Pack in chunks on `threads` threads (each record depends only on its
+ * own primitive). */
+static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
+    std::vector<GPrim>& prims, std::vector<AABB>& boxes, unsigned threads = 1)
+{
+  const int n = I->NPrimitive;
+  prims.resize(n);
+  boxes.resize(n);
+  const int chunks = (int) std::min<long>(std::max(1u, threads), n / 16384 + 1);
+  if (chunks <= 1)
+    return PackBasisRange(I, B, camera, perspective, prims, boxes, 0, n);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> pool;
+  const int step = (n + chunks - 1) / chunks;
+  for (int c = 0; c < chunks; ++c) {
+    const int b = c * step, e = std::min(n, b + step);
+    if (b < e)
+      pool.emplace_back([&, b, e]() {
+        if (!PackBasisRange(I, B, camera, perspective, prims, boxes, b, e))
+          ok = false;
+      });
+  }
+  for (auto& t : pool)
+    t.join();
+  return ok;
+}
+
 /*
  * Label glyph pixmaps (RGBA, 4 bytes per texel) packed into one array of
  * 32 bit words, each glyph once. Returns the first word of char_id's pixmap
@@ -514,14 +607,11 @@ static void PackGlyph(PyMOLGlobals* G, int char_id, std::vector<uint32_t>& glyph
   memcpy(glyphs.data() + offset, pm.buffer, n * 4); /* little endian only */
 }
 
-static void PackShades(CRay* I, std::vector<GShade>& shades,
-    std::vector<uint32_t>& glyphs)
+static void PackShadesRange(CRay* I, std::vector<GShade>& shades,
+    std::vector<uint32_t>& glyphs, std::unordered_map<int, uint32_t>& seen, int a0, int a1)
 {
-  std::unordered_map<int, uint32_t> seen;
   const CBasis* B = I->Basis + 1;
-  const int n = I->NPrimitive;
-  shades.resize(n);
-  for (int a = 0; a < n; ++a) {
+  for (int a = a0; a < a1; ++a) {
     const CPrimitive* prm = I->Primitive + a;
     GShade& s = shades[a];
     memset(&s, 0, sizeof(s));
@@ -557,6 +647,37 @@ static void PackShades(CRay* I, std::vector<GShade>& shades,
       s.v2[3] = (float) h;
     }
   }
+}
+
+/* Label glyphs are packed in primitive order (their offsets depend on it),
+ * so scenes with labels pack on one thread; others in chunks. */
+static void PackShades(CRay* I, std::vector<GShade>& shades,
+    std::vector<uint32_t>& glyphs, unsigned threads = 1)
+{
+  std::unordered_map<int, uint32_t> seen;
+  const int n = I->NPrimitive;
+  shades.resize(n);
+  int chunks = (int) std::min<long>(std::max(1u, threads), n / 16384 + 1);
+  for (int a = 0; chunks > 1 && a < n; ++a)
+    if (I->Primitive[a].type == cPrimCharacter)
+      chunks = 1;
+  if (chunks <= 1) {
+    PackShadesRange(I, shades, glyphs, seen, 0, n);
+    return;
+  }
+  std::vector<std::thread> pool;
+  const int step = (n + chunks - 1) / chunks;
+  for (int c = 1; c < chunks; ++c) {
+    const int b = c * step, e = std::min(n, b + step);
+    if (b < e)
+      pool.emplace_back([&, b, e]() {
+        std::unordered_map<int, uint32_t> no_glyphs;
+        PackShadesRange(I, shades, glyphs, no_glyphs, b, e);
+      });
+  }
+  PackShadesRange(I, shades, glyphs, seen, 0, std::min(n, step));
+  for (auto& t : pool)
+    t.join();
 }
 
 /* Build the tree over `in` and write the primitives in leaf order to `out`
@@ -1106,7 +1227,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
         std::vector<GPrim> prims;
         std::vector<AABB> boxes;
         const auto tp = std::chrono::steady_clock::now();
-        j.ok = PackBasis(I, j.basis, j.camera, j.camera && persp, prims, boxes);
+        j.ok = PackBasis(I, j.basis, j.camera, j.camera && persp, prims, boxes, per);
         j.t_pack = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
         if (j.ok)
           BuildTree(prims, boxes, j.out, j.nodes, per);
@@ -1119,7 +1240,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
         for (size_t i = 0; i < jobs.size(); ++i)
           pool.emplace_back(build, std::ref(jobs[i]));
       const double ts = UtilGetSeconds(G);
-      PackShades(I, frame.shades, frame.glyphs);
+      PackShades(I, frame.shades, frame.glyphs, std::max(1u, all / 4));
       t_shade_pack = UtilGetSeconds(G) - ts;
       if (all <= 1)
         for (auto& j : jobs)

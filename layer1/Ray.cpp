@@ -43,6 +43,9 @@ Z* -------------------------------------------------------------------
 #define SettingGetfv SettingGetGlobal_3fv
 
 #include"Basis.h"
+#include <algorithm>
+#include <thread>
+#include <vector>
 #include"RayGPU.h"
 
 #ifndef RAY_SMALL
@@ -127,6 +130,43 @@ static void RayTransformInverseNormals33(unsigned int n, float3 * q, const float
 static
 void RayProjectTriangle(CRay * I, RayInfo * r, float *light, float *v0, float *n0,
                         float scale);
+
+/* Run fn(begin, end) over [0, n) in chunks on several threads. Used for the
+ * per vertex and per primitive loops of the basis transforms: each element
+ * is computed by the same code as before, only by different threads, so
+ * the results are identical. PYMOL_RAY_PREP_THREADS=<n> sets the thread
+ * count (1: calling thread only). */
+template <typename F>
+static void RayParallelFor(size_t n, F fn)
+{
+  constexpr size_t kMinChunk = 16384;
+  static const unsigned threads = []() {
+    if (const char* env = getenv("PYMOL_RAY_PREP_THREADS")) {
+      int v = atoi(env);
+      if (v >= 1)
+        return (unsigned) std::min(v, 64);
+    }
+    unsigned hc = std::thread::hardware_concurrency();
+    return hc ? std::min(hc, 16u) : 1u;
+  }();
+  const size_t chunks = std::min<size_t>(threads, n / kMinChunk);
+  if (chunks <= 1) {
+    fn((size_t) 0, n);
+    return;
+  }
+  std::vector<std::thread> pool;
+  pool.reserve(chunks - 1);
+  const size_t step = (n + chunks - 1) / chunks;
+  for (size_t c = 1; c < chunks; ++c) {
+    const size_t b = c * step, e = std::min(n, b + step);
+    if (b < e)
+      pool.emplace_back([&fn, b, e]() { fn(b, e); });
+  }
+  fn((size_t) 0, std::min(n, step));
+  for (auto& t : pool)
+    t.join();
+}
+
 void RaySetContext(CRay * I, pymol::RenderContext context)
 {
   I->context = context;
@@ -877,8 +917,10 @@ int RayTransformFirst(CRay * I, int perspective, int identity)
     if(identity) {
       UtilCopyMem(basis1->Vertex, basis0->Vertex, basis0->NVertex * sizeof(float) * 3);
     } else {
-      RayApplyMatrix33(basis0->NVertex, (float3 *) basis1->Vertex,
-		       I->ModelView, (float3 *) basis0->Vertex);
+      RayParallelFor(basis0->NVertex, [&](size_t b, size_t e) {
+        RayApplyMatrix33((unsigned) (e - b), (float3 *) basis1->Vertex + b,
+                         I->ModelView, (float3 *) basis0->Vertex + b);
+      });
     }
   }
   ok &= !I->G->Interrupt;
@@ -899,17 +941,21 @@ int RayTransformFirst(CRay * I, int perspective, int identity)
     if(identity) {
       UtilCopyMem(basis1->Normal, basis0->Normal, basis0->NNormal * sizeof(float) * 3);
     } else {
-      RayTransformNormals33(basis0->NNormal, (float3 *) basis1->Normal,
-			    I->ModelView, (float3 *) basis0->Normal);
+      RayParallelFor(basis0->NNormal, [&](size_t b, size_t e) {
+        RayTransformNormals33((unsigned) (e - b), (float3 *) basis1->Normal + b,
+                              I->ModelView, (float3 *) basis0->Normal + b);
+      });
     }
     basis1->NNormal = basis0->NNormal;
   }
   ok &= !I->G->Interrupt;
+  ok &= !I->G->Interrupt;
+  if(!ok)
+    return ok;
   if(perspective) {
-    for(a = 0; ok && a < I->NPrimitive; a++) {
-      prm = I->Primitive + a;
-
-      prm = I->Primitive + a;
+    RayParallelFor(I->NPrimitive, [&](size_t pb, size_t pe) {
+    for(size_t a = pb; a < pe; a++) {
+      CPrimitive *prm = I->Primitive + a;
       switch (prm->type) {
       case cPrimTriangle:
       case cPrimCharacter:
@@ -920,11 +966,13 @@ int RayTransformFirst(CRay * I, int perspective, int identity)
                                            basis1->Vert2Normal[prm->vert] * 3);
         break;
       }
-      ok &= !I->G->Interrupt;
     }
+    });
   } else {
-    for(a = 0; ok && a < I->NPrimitive; a++) {
-      prm = I->Primitive + a;
+    RayParallelFor(I->NPrimitive, [&](size_t pb, size_t pe) {
+    for(size_t a = pb; a < pe; a++) {
+      CPrimitive *prm = I->Primitive + a;
+      float *v0;
       switch (prm->type) {
       case cPrimTriangle:
       case cPrimCharacter:
@@ -946,9 +994,10 @@ int RayTransformFirst(CRay * I, int perspective, int identity)
         break;
 
       }
-      ok &= !I->G->Interrupt;
     }
+    });
   }
+  ok &= !I->G->Interrupt;
   return ok;
 }
 
@@ -981,33 +1030,31 @@ static int RayTransformBasis(CRay * I, CBasis * basis1)
   if (ok)
     VLASize2<float>(basis1->Radius2, basis0->NVertex);
   CHECKOK(ok, basis1->Radius2);
-  v0 = basis0->Vertex;
-  v1 = basis1->Vertex;
-  for(a = 0; ok && a < basis0->NVertex; a++) {
-    matrix_transform33f3f(basis1->Matrix, v0, v1);
-    v0 += 3;
-    v1 += 3;
-    basis1->Radius[a] = basis0->Radius[a];
-    basis1->Radius2[a] = basis0->Radius2[a];
-    basis1->Vert2Normal[a] = basis0->Vert2Normal[a];
-  }
-  if (ok){
-    v0 = basis0->Normal;
-    v1 = basis1->Normal;
-  }
-  for(a = 0; ok && a < basis0->NNormal; a++) {
-    matrix_transform33f3f(basis1->Matrix, v0, v1);
-    v0 += 3;
-    v1 += 3;
-  }
+  if (!ok)
+    return ok;
+  RayParallelFor(basis0->NVertex, [&](size_t b, size_t e) {
+    for(size_t a = b; a < e; a++) {
+      matrix_transform33f3f(basis1->Matrix, basis0->Vertex + 3 * a,
+                            basis1->Vertex + 3 * a);
+      basis1->Radius[a] = basis0->Radius[a];
+      basis1->Radius2[a] = basis0->Radius2[a];
+      basis1->Vert2Normal[a] = basis0->Vert2Normal[a];
+    }
+  });
+  RayParallelFor(basis0->NNormal, [&](size_t b, size_t e) {
+    for(size_t a = b; a < e; a++)
+      matrix_transform33f3f(basis1->Matrix, basis0->Normal + 3 * a,
+                            basis1->Normal + 3 * a);
+  });
   if (ok){
     basis1->MaxRadius = basis0->MaxRadius;
     basis1->MinVoxel = basis0->MinVoxel;
     basis1->NVertex = basis0->NVertex;
     basis1->NNormal = basis0->NNormal;
   }
-  for(a = 0; ok && a < I->NPrimitive; a++) {
-    prm = I->Primitive + a;
+  RayParallelFor(I->NPrimitive, [&](size_t pb, size_t pe) {
+  for(size_t a = pb; a < pe; a++) {
+    CPrimitive *prm = I->Primitive + a;
     switch (prm->type) {
     case cPrimTriangle:
     case cPrimCharacter:
@@ -1027,6 +1074,7 @@ static int RayTransformBasis(CRay * I, CBasis * basis1)
 
     }
   }
+  });
   return ok;
 }
 
