@@ -144,6 +144,7 @@ struct Frame {
   std::vector<GNode> light_nodes;  /* may be empty when shadows are off */
   std::vector<GLight> lights;      /* one per directional light, may be empty */
   std::vector<GShade> shades;
+  std::vector<uint32_t> glyphs;    /* label glyph RGBA texels, may be empty */
   bool outline_pass = false;    /* ray_trace_mode: run steps 2 to 4 */
   bool outline_fog = false;     /* with the depth fill (step 3, three times) */
   unsigned int* image = nullptr;  /* output, width * height */

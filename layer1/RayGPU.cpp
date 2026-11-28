@@ -11,6 +11,7 @@
 
 #include "Base.h"
 #include "Basis.h"
+#include "Character.h"
 #include "Color.h"
 #include "Feedback.h"
 #include "Ray.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 
 #ifndef _PYMOL_RAY_GPU
 
@@ -337,13 +339,15 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
       box_point(bx, end, pad);
       break;
     }
-    case cPrimTriangle: {
-      /* pre: [0..2] = v1 - v0, [3..5] = v2 - v0, and for the orthoscopic
+    case cPrimTriangle:
+    case cPrimCharacter: {
+      /* Labels are two triangles per glyph and hit like triangles.
+       * pre: [0..2] = v1 - v0, [3..5] = v2 - v0, and for the orthoscopic
        * precompute also [6] = valid, [7] = 1/det. The perspective precompute
        * (BasisTrianglePrecomputePerspective) only has the edges, and
        * perspective rays never cull. */
       const bool ortho = !(camera && perspective);
-      g.d[0] = cPrimTriangle;
+      g.d[0] = prm->type;
       g.d[2] = (camera && ortho) ? (uint32_t) (prm->cull != 0) : 0u;
       set4(g.a, v, 0.0F);
       g.b[0] = pre[0];
@@ -370,8 +374,40 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
   return true;
 }
 
-static void PackShades(CRay* I, std::vector<GShade>& shades)
+/*
+ * Label glyph pixmaps (RGBA, 4 bytes per texel) packed into one array of
+ * 32 bit words, each glyph once. Returns the first word of char_id's pixmap
+ * and its size, or a zero size for an id CharacterInterpolate rejects.
+ */
+static void PackGlyph(PyMOLGlobals* G, int char_id, std::vector<uint32_t>& glyphs,
+    std::unordered_map<int, uint32_t>& seen, uint32_t& offset, uint32_t& width,
+    uint32_t& height)
 {
+  offset = width = height = 0;
+  CCharacter* C = G->Character;
+  if (!C || char_id <= 0 || char_id > C->MaxAlloc)
+    return;
+  const CPixmap& pm = C->Char[char_id].Pixmap;
+  if (!pm.buffer || pm.width <= 0 || pm.height <= 0)
+    return;
+  width = (uint32_t) pm.width;
+  height = (uint32_t) pm.height;
+  auto it = seen.find(char_id);
+  if (it != seen.end()) {
+    offset = it->second;
+    return;
+  }
+  offset = (uint32_t) glyphs.size();
+  seen[char_id] = offset;
+  const size_t n = (size_t) width * height;
+  glyphs.resize(glyphs.size() + n);
+  memcpy(glyphs.data() + offset, pm.buffer, n * 4); /* little endian only */
+}
+
+static void PackShades(CRay* I, std::vector<GShade>& shades,
+    std::vector<uint32_t>& glyphs)
+{
+  std::unordered_map<int, uint32_t> seen;
   const CBasis* B = I->Basis + 1;
   const int n = I->NPrimitive;
   shades.resize(n);
@@ -393,6 +429,21 @@ static void PackShades(CRay* I, std::vector<GShade>& shades)
       set4(s.n2, nrm + 9, prm->tr[2]);
       set4(s.v1, v + 3, 0.0F);
       set4(s.v2, v + 6, 0.0F);
+    } else if (prm->type == cPrimCharacter) {
+      /* c1..c3 hold the glyph texel coordinates of the three corners. The
+       * vertex normals all face the camera. nf.w, v1.w and v2.w hold the
+       * glyph's first word, width and height as float values (bit patterns
+       * of small integers are denormals, which GPUs may flush to zero). */
+      const int vert = prm->vert;
+      const float* nrm = B->Normal + 3 * B->Vert2Normal[vert];
+      uint32_t off, w, h;
+      PackGlyph(I->G, prm->char_id, glyphs, seen, off, w, h);
+      set4(s.nf, nrm, (float) off);
+      set4(s.n0, nrm + 3, 0.0F);
+      set4(s.n1, nrm + 6, 0.0F);
+      set4(s.n2, nrm + 9, 0.0F);
+      s.v1[3] = (float) w;
+      s.v2[3] = (float) h;
     }
   }
 }
@@ -461,7 +512,7 @@ static const char* Unsupported(CRay* I, RayGPURenderArgs& args)
       break;
     }
     case cPrimCharacter:
-      return "labels";
+      break;
     default:
       return "unknown primitive";
     }
@@ -699,6 +750,8 @@ static void FillParams(CRay* I, RayGPURenderArgs& args, GParams& P)
   P.fog[0] = fog;
   P.fog[1] = fog_start;
   P.fog[2] = inv1minus_fog_start;
+  P.fog[3] = SettingGetGlobal_f(G, cSetting_ray_label_specular);
+  P.words[2] = (uint32_t) SettingGetGlobal_i(G, cSetting_label_shadow_mode);
   set4(P.bkrd, args.bkrd_top, 0.0F);
   P.edge[0] = 0.35356F * invWdthRange;
   P.edge[1] = 0.35356F * invHgtRange;
@@ -861,7 +914,13 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
       frame.lights.push_back(gl);
     }
   }
-  PackShades(I, frame.shades);
+  PackShades(I, frame.shades, frame.glyphs);
+  if (frame.glyphs.size() > (size_t(1) << 24)) {
+    /* glyph offsets travel as floats, exact only below 2^24 */
+    PRINTFB(G, FB_Ray, FB_Details)
+      " Ray: GPU path skipped (too many label glyph texels), using the CPU ray tracer.\n" ENDFB(G);
+    return false;
+  }
 
   const double t1 = UtilGetSeconds(G);
 
