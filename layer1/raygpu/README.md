@@ -58,7 +58,8 @@ partial shadows with `ray_transparency_shadows`.
 * orthoscopic and perspective camera (`field_of_view`)
 * spheres, cylinders (flat, round and open caps), sausages, triangles, cones
   (flat or open caps; the quadratic is solved in coordinates relative to
-  the ray, so no double precision is needed)
+  the ray, so no double precision is needed), ellipsoids (the ellipsoids
+  representation and CGO ellipsoids with orthogonal axes no longer than 1)
 * `light_count` 1 to 10 (PyMOL's default is 2), `ray_shadows` per light,
   `spec_count`, `ray_spec_local` (perspective)
 * `ambient`, `direct`, `reflect`, `power`, `reflect_power`,
@@ -81,7 +82,9 @@ partial shadows with `ray_transparency_shadows`.
 
 ## Falls back to the CPU
 
-labels, ellipsoids, `ray_texture`, color ramps, `ray_interior_color`, gradient or image backgrounds, chromadepth,
+labels, ellipsoids with skewed, zero length or longer than 1 axes (only
+possible through CGO), `ray_texture`, color ramps, `ray_interior_color`,
+gradient or image backgrounds, chromadepth,
 `ray_blend_colors`, `ray_volume`, `ray_shadow_decay_factor`,
 `ray_clip_shadows`, big endian hosts.
 

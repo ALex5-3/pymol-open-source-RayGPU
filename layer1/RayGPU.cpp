@@ -280,6 +280,20 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
       box_point(bx, v, r);
       break;
     }
+    case cPrimEllipsoid: {
+      /* a = center, bounding radius; b, c = unit axes 1 and 2 in this basis
+       * with their lengths; asfloat(d.z) = length of axis 3, which the
+       * kernel rebuilds as cross(axis 1, axis 2) (Unsupported checks that
+       * the axes are orthogonal) */
+      const float r = B->Radius[vert];
+      g.d[0] = cPrimEllipsoid;
+      set4(g.a, v, r);
+      set4(g.b, nrm, prm->n0[0]);
+      set4(g.c, nrm + 3, prm->n0[1]);
+      memcpy(&g.d[2], &prm->n0[2], sizeof(float));
+      box_point(bx, v, r);
+      break;
+    }
     case cPrimCylinder:
     case cPrimSausage: {
       const float r = B->Radius[vert];
@@ -427,10 +441,25 @@ static const char* Unsupported(CRay* I, RayGPURenderArgs& args)
     case cPrimTriangle:
     case cPrimCone:
       break;
+    case cPrimEllipsoid: {
+      /* zero length axes divide by zero on the CPU, and the kernel only
+       * stores two axes, so the third has to be their cross product */
+      if (!(prm->n0[0] > R_SMALL8 && prm->n0[1] > R_SMALL8 && prm->n0[2] > R_SMALL8))
+        return "flat ellipsoids";
+      if (fabsf(dot_product3f(prm->n1, prm->n2)) > 1e-4F ||
+          fabsf(dot_product3f(prm->n1, prm->n3)) > 1e-4F ||
+          fabsf(dot_product3f(prm->n2, prm->n3)) > 1e-4F)
+        return "skewed ellipsoid axes";
+      /* the surface lies at r1 * length along each axis. Longer than 1 pokes
+       * out of the bounding sphere, and the CPU then shows only the parts
+       * its voxel grid happens to reach (the ellipsoid rep always scales
+       * the longest axis to 1). */
+      if (prm->n0[0] > 1.0001F || prm->n0[1] > 1.0001F || prm->n0[2] > 1.0001F)
+        return "ellipsoid axes longer than 1";
+      break;
+    }
     case cPrimCharacter:
       return "labels";
-    case cPrimEllipsoid:
-      return "ellipsoids";
     default:
       return "unknown primitive";
     }
@@ -438,10 +467,12 @@ static const char* Unsupported(CRay* I, RayGPURenderArgs& args)
       return "ray_texture";
     if (prm->ramped)
       return "color ramps";
-    /* the tracer reads c2 only for cylinders, sausages and triangles and c3
-     * only for triangles (spheres can leave them uninitialized) */
+    /* the tracer reads c2 only for cylinders, cones, sausages and triangles
+     * and c3 only for triangles (spheres and ellipsoids can leave them
+     * uninitialized) */
+    const bool uses_c2 = prm->type != cPrimSphere && prm->type != cPrimEllipsoid;
     if (prm->c1[0] <= (float) cColorExtCutoff ||
-        (prm->type != cPrimSphere && prm->c2[0] <= (float) cColorExtCutoff) ||
+        (uses_c2 && prm->c2[0] <= (float) cColorExtCutoff) ||
         (prm->type == cPrimTriangle && prm->c3[0] <= (float) cColorExtCutoff))
       return "color ramps";
   }
@@ -622,6 +653,12 @@ static void FillParams(CRay* I, RayGPURenderArgs& args, GParams& P)
   P.flags[3] = fog_flag;
   P.flags2[0] = fog_range_flag;
   P.flags2[1] = 0;
+  for (int a = 0; a < I->NPrimitive; ++a) {
+    if (I->Primitive[a].type == cPrimEllipsoid) {
+      P.flags2[1] = 1; /* ellipsoid hits count from dist 0, not from front */
+      break;
+    }
+  }
   P.flags3[0] = args.perspective ? 1 : 0;
   P.flags3[1] = SettingGetGlobal_i(G, cSetting_ray_spec_local) ? 1 : 0;
   P.flags3[2] = std::max(n_basis - 2, 0);
