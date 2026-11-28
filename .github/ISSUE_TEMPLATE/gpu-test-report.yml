@@ -1,0 +1,35 @@
+name: GPU test report
+description: Share the result of testing/raygpu_volunteer/volunteer_test.py
+title: "GPU test report: "
+labels: ["gpu-test-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing GPU ray tracing. Please add your GPU name to
+        the title, for example "GPU test report: Radeon RX 7800 XT".
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card
+      placeholder: AMD Radeon RX 7800 XT
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: Driver and version (if you know it)
+      placeholder: "Adrenalin 25.11.1, or Mesa 25.2 (RADV)"
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: Paste the contents of testing/raygpu_volunteer/out/report.md
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Crashes, errors while building, or images that looked wrong.
