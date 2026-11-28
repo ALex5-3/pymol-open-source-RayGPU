@@ -853,7 +853,11 @@ def compile_ray_gpu_kernel(generated_dir):
                              "-target", "metal", "-o",
                              os.path.join(generated_dir, "raytrace.metal")])
     if used is None and glslang:
-        cmd = [glslang, "-V", "-D", "-e", "main", "-S", "comp",
+        # -g0 leaves out debug names. With them, glslang names each buffer's
+        # block type after the first buffer using it (camPrims, depthBuf),
+        # and MoltenVK's Metal translation then declares a variable with
+        # the same name as its type, which the Metal compiler rejects.
+        cmd = [glslang, "-V", "-g0", "-D", "-e", "main", "-S", "comp",
                "--target-env", "vulkan1.1", "-o", spv, src]
         if subprocess.call(cmd, stdout=subprocess.DEVNULL) == 0:
             used = "glslangValidator"
