@@ -65,10 +65,11 @@ identical. For that the backend marks every float add, multiply and dot
 product of the SPIR-V `NoContraction` when it loads the kernel, so the
 driver fuses none of them into FMAs (each smaller pipeline would otherwise
 fuse, and round, in other places; the CPU tracer does not fuse either, and
-the GPU images get slightly closer to the CPU ones). This is on by default
-except on Intel GPUs, where it cost about a third of the speed; there a
-few multiply-adds marked `precise` keep all but a handful of perspective
-pixels identical. `PYMOL_RAY_GPU_NO_FMA=0/1` chooses on any GPU.
+the GPU images get closer to the CPU ones, for example outlines from 66 to
+98 dB PSNR). On an RTX 4070 Ti and an Intel UHD 770 it made no measurable
+difference in speed. `PYMOL_RAY_GPU_NO_FMA=0` lets the driver fuse again;
+a few multiply-adds marked `precise` then still keep most, but not all,
+pixels identical between pipelines.
 `PYMOL_RAY_GPU_PIPELINE_STATS=1` prints the driver's statistics
 (registers, scratch memory, instructions) of every pipeline it builds,
 where the driver reports them. With `blather` the stats line

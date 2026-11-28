@@ -622,15 +622,12 @@ bool VulkanBackend::createPipeline(std::string& error)
   VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   smci.codeSize = RayGPUKernelSpvWords * 4;
   smci.pCode = RayGPUKernelSpv;
-  /* No FMA fusion (see SpirvNoContraction) where it costs little: not on
-   * Intel GPUs, which lost a third of their speed without it.
-   * PYMOL_RAY_GPU_NO_FMA=0/1 chooses on any GPU. */
+  /* No FMA fusion (see SpirvNoContraction). Timed on an RTX 4070 Ti and
+   * an Intel UHD 770: same speed either way, and closer to the CPU image.
+   * PYMOL_RAY_GPU_NO_FMA=0 lets the driver fuse again. */
   {
     const char* env = getenv("PYMOL_RAY_GPU_NO_FMA");
-    if (env && (env[0] == '0' || env[0] == '1'))
-      m_no_fma = env[0] == '1';
-    else
-      m_no_fma = m_props.vendorID != 0x8086;
+    m_no_fma = !(env && env[0] == '0');
   }
   std::vector<uint32_t> nc_spv;
   std::vector<uint32_t> dev_spv; /* DEVTEST */
