@@ -58,7 +58,7 @@ submission.
 GPU buffers are kept from one render to the next and reused while they fit
 (and are not much bigger than needed), so a render does not allocate, and
 the driver does not clear, hundreds of MB again. They are released when
-they would hold more than 1 GB, after a failed render, or always with
+they would hold more than 2 GB or a quarter of the GPU's memory, after a failed render, or always with
 `PYMOL_RAY_GPU_KEEP_BUFFERS=0`.
 
 The backend picks a discrete GPU first, then an integrated one. On a PC with
