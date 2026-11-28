@@ -630,20 +630,6 @@ bool VulkanBackend::createPipeline(std::string& error)
     m_no_fma = !(env && env[0] == '0');
   }
   std::vector<uint32_t> nc_spv;
-  std::vector<uint32_t> dev_spv; /* DEVTEST */
-  if (const char* path = getenv("PYMOL_RAY_GPU_SPV")) {
-    if (FILE* fp = fopen(path, "rb")) {
-      fseek(fp, 0, SEEK_END);
-      long n = ftell(fp);
-      fseek(fp, 0, SEEK_SET);
-      dev_spv.resize(n / 4);
-      if (fread(dev_spv.data(), 4, dev_spv.size(), fp) == dev_spv.size()) {
-        smci.codeSize = dev_spv.size() * 4;
-        smci.pCode = dev_spv.data();
-      }
-      fclose(fp);
-    }
-  }
   if (m_no_fma && SpirvNoContraction((const uint32_t*) smci.pCode, smci.codeSize / 4, nc_spv)) {
     smci.codeSize = nc_spv.size() * 4;
     smci.pCode = nc_spv.data();
