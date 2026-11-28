@@ -61,6 +61,8 @@ struct VkApi {
   VKFN(vkEnumerateDeviceExtensionProperties);
   VKFN(vkCreateDevice);
   VKFN(vkGetDeviceProcAddr);
+  VKFN(vkGetPipelineExecutablePropertiesKHR);
+  VKFN(vkGetPipelineExecutableStatisticsKHR);
   VKFN(vkDestroyDevice);
   VKFN(vkGetDeviceQueue);
   VKFN(vkCreateBuffer);
@@ -163,6 +165,15 @@ static bool StepUsesFeatures(int step)
 
 /* PYMOL_RAY_GPU_SPECIALIZE=0: one generic pipeline for every step, as
  * before the kernel was specialized (for comparing the two). */
+/* PYMOL_RAY_GPU_PIPELINE_STATS=1: print the driver's statistics of every
+ * pipeline built (registers, spills, ...), where the driver offers them
+ * (VK_KHR_pipeline_executable_properties). For tuning the kernel. */
+static bool PipelineStatsWanted()
+{
+  const char* env = getenv("PYMOL_RAY_GPU_PIPELINE_STATS");
+  return env && env[0] == '1';
+}
+
 static bool Specialize()
 {
   const char* env = getenv("PYMOL_RAY_GPU_SPECIALIZE");
@@ -215,6 +226,8 @@ private:
   size_t m_cache_bytes = 0; /* size of the data the cache file last held */
   int m_new_pipelines = 0;  /* built by the current render */
   double m_pipeline_ms = 0; /* and how long that took */
+  bool m_pipeline_stats = false; /* PYMOL_RAY_GPU_PIPELINE_STATS=1 */
+  void printPipelineStats(VkPipeline pipe, int step, uint32_t features);
   VkDescriptorPool m_pool = VK_NULL_HANDLE;
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
   VkFence m_fence = VK_NULL_HANDLE;
@@ -439,10 +452,19 @@ bool VulkanBackend::init(std::string& error)
     vk.vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> props(n);
     vk.vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &n, props.data());
-    for (auto& p : props)
+    for (auto& p : props) {
       if (!strcmp(p.extensionName, "VK_KHR_portability_subset"))
         dev_ext.push_back("VK_KHR_portability_subset");
+      if (PipelineStatsWanted() &&
+          !strcmp(p.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        dev_ext.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        m_pipeline_stats = true;
+      }
+    }
   }
+  VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexf{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+  pexf.pipelineExecutableInfo = VK_TRUE;
   float prio = 1.0F;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
   qci.queueFamilyIndex = m_queue_family;
@@ -453,9 +475,17 @@ bool VulkanBackend::init(std::string& error)
   dci.pQueueCreateInfos = &qci;
   dci.enabledExtensionCount = (uint32_t) dev_ext.size();
   dci.ppEnabledExtensionNames = dev_ext.data();
+  if (m_pipeline_stats)
+    dci.pNext = &pexf;
   VKCHECK(vk.vkCreateDevice(m_phys, &dci, nullptr, &m_device), "vkCreateDevice");
 
 #define LOADD(name) vk.name = (PFN_##name) vk.vkGetDeviceProcAddr(m_device, #name)
+  if (m_pipeline_stats) {
+    LOADD(vkGetPipelineExecutablePropertiesKHR);
+    LOADD(vkGetPipelineExecutableStatisticsKHR);
+    m_pipeline_stats = vk.vkGetPipelineExecutablePropertiesKHR &&
+                       vk.vkGetPipelineExecutableStatisticsKHR;
+  }
   LOADD(vkDestroyDevice);
   LOADD(vkGetDeviceQueue);
   LOADD(vkCreateBuffer);
@@ -661,6 +691,8 @@ VkPipeline VulkanBackend::getPipeline(int step, uint32_t features, std::string& 
   cpci.stage.pName = "main";
   cpci.stage.pSpecializationInfo = &si;
   cpci.layout = m_layout;
+  if (m_pipeline_stats)
+    cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
   VkPipeline pipe = VK_NULL_HANDLE;
   const VkResult r = vk.vkCreateComputePipelines(m_device, m_cache, 1, &cpci, nullptr, &pipe);
   if (r != VK_SUCCESS) {
@@ -668,10 +700,56 @@ VkPipeline VulkanBackend::getPipeline(int step, uint32_t features, std::string& 
     return VK_NULL_HANDLE;
   }
   m_pipelines[key] = pipe;
+  if (m_pipeline_stats)
+    printPipelineStats(pipe, step, features);
   ++m_new_pipelines;
   m_pipeline_ms += std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   return pipe;
+}
+
+void VulkanBackend::printPipelineStats(VkPipeline pipe, int step, uint32_t features)
+{
+  VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+  pi.pipeline = pipe;
+  uint32_t n = 0;
+  vk.vkGetPipelineExecutablePropertiesKHR(m_device, &pi, &n, nullptr);
+  std::vector<VkPipelineExecutablePropertiesKHR> props(n);
+  for (auto& p : props)
+    p.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+  vk.vkGetPipelineExecutablePropertiesKHR(m_device, &pi, &n, props.data());
+  for (uint32_t e = 0; e < n; ++e) {
+    VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+    ei.pipeline = pipe;
+    ei.executableIndex = e;
+    uint32_t ns = 0;
+    vk.vkGetPipelineExecutableStatisticsKHR(m_device, &ei, &ns, nullptr);
+    std::vector<VkPipelineExecutableStatisticKHR> st(ns);
+    for (auto& x : st)
+      x.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+    vk.vkGetPipelineExecutableStatisticsKHR(m_device, &ei, &ns, st.data());
+    std::string line;
+    for (auto& x : st) {
+      char v[64];
+      switch (x.format) {
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+        snprintf(v, sizeof(v), "%u", (unsigned) x.value.b32);
+        break;
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+        snprintf(v, sizeof(v), "%lld", (long long) x.value.i64);
+        break;
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+        snprintf(v, sizeof(v), "%llu", (unsigned long long) x.value.u64);
+        break;
+      default:
+        snprintf(v, sizeof(v), "%g", x.value.f64);
+      }
+      line += std::string(x.name) + "=" + v + "; ";
+    }
+    fprintf(stderr, "RAYGPU-PIPESTATS step %d features %04x exe %u (%s): %s\n", step,
+        features & 0xFFFFu, e, props[e].name, line.c_str());
+  }
+  fflush(stderr);
 }
 
 /* ---- pipeline cache on disk ------------------------------------------ */
