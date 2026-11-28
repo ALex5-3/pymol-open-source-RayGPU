@@ -110,6 +110,7 @@ enum Binding {
   B_IMAGE,
   B_DEPTH,
   B_EDGING,
+  B_LIGHTS,
   B_COUNT
 };
 
@@ -544,7 +545,7 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   Buffer bufs[B_COUNT];
   Buffer params2, readback;
   std::vector<Buffer> staging;
-  staging.reserve(8);
+  staging.reserve(16); /* pairs keep pointers into it: never reallocate */
   std::vector<VkBufferCopy> copies;
   std::vector<std::pair<Buffer*, Buffer*>> pairs;
   bool ok = true;
@@ -552,7 +553,9 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   /* empty light arrays still need a valid binding */
   static const GPrim dummy_prim{};
   static const GNode dummy_node{};
+  static const GLight dummy_light{};
   const bool have_light = !f.light_prims.empty();
+  const bool have_lights = !f.lights.empty();
 
   GParams p2 = f.params;
   p2.dims[2] = 1;
@@ -570,6 +573,9 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
                  staging, copies, pairs, error);
   ok = ok && upload(bufs[B_LIGHT_NODES], have_light ? (const void*) f.light_nodes.data() : &dummy_node,
                  have_light ? f.light_nodes.size() * sizeof(GNode) : sizeof(GNode), SSBO,
+                 staging, copies, pairs, error);
+  ok = ok && upload(bufs[B_LIGHTS], have_lights ? (const void*) f.lights.data() : &dummy_light,
+                 have_lights ? f.lights.size() * sizeof(GLight) : sizeof(GLight), SSBO,
                  staging, copies, pairs, error);
   ok = ok && upload(bufs[B_SHADES], f.shades.data(), f.shades.size() * sizeof(GShade),
                  SSBO, staging, copies, pairs, error);

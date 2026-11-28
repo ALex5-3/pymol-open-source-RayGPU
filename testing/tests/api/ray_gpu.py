@@ -60,10 +60,34 @@ class TestRayGpu(testing.PyMOLTestCase):
         cmd.set('depth_cue', 0)
         self._compare()
 
-    def testFallbackPerspective(self):
-        # perspective is not on the GPU yet: falls back, images identical
+    def testPerspective(self):
         self._scene('sticks')
         cmd.set('orthoscopic', 0)
+        self._compare()
+
+    def testPerspectiveSurfaceSpecLocal(self):
+        self._scene('surface')
+        cmd.set('orthoscopic', 0)
+        cmd.set('ray_spec_local', 1)
+        self._compare()
+
+    def testDefaultSettings(self):
+        # PyMOL defaults: perspective camera, light_count 2
+        self._scene('sticks')
+        cmd.set('orthoscopic', 0)
+        cmd.set('light_count', 2)
+        self._compare()
+
+    def testMultipleLights(self):
+        self._scene('spheres')
+        cmd.set('light_count', 4)
+        cmd.set('spec_count', 2)
+        self._compare()
+
+    def testFallbackOutline(self):
+        # ray_trace_mode outlines are not on the GPU yet: images identical
+        self._scene('sticks')
+        cmd.set('ray_trace_mode', 1)
         self._compare(count=0)
 
     def testFallbackTransparency(self):
