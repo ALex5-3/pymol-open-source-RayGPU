@@ -40,6 +40,13 @@ single dispatch. `PYMOL_RAY_GPU_BAND_ROWS=<n>` forces a fixed band height,
 and `feedback enable, ray, blather` prints the band count and the longest
 submission.
 
+The backend picks a discrete GPU first, then an integrated one. On a PC with
+both (for example an NVIDIA card and the Intel graphics built into the CPU),
+`PYMOL_RAY_GPU_DEVICE` chooses another one: either its number in the Vulkan
+device list (`0`, `1`, ...) or part of its name, ignoring case (`intel`,
+`nvidia`, `amd`). If nothing matches, the warning lists the devices and
+the CPU tracer is used.
+
 Shadow rays and orthoscopic primary rays run along -Z of their basis,
 exactly like the CPU tracer, so the hit routines are direct ports of
 `ZLineToSphere`, `ZLineToSphereCapped`, `ZLineClipPoint` and the triangle

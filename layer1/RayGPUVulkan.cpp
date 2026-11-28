@@ -15,6 +15,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -170,6 +171,7 @@ private:
   VkFence m_fence = VK_NULL_HANDLE;
   std::string m_stats;
   std::string m_name;
+  std::string m_device_list;
 };
 
 #define VKCHECK(expr, what)                                                    \
@@ -286,11 +288,35 @@ bool VulkanBackend::init(std::string& error)
     default: return 1;
     }
   };
+  /* PYMOL_RAY_GPU_DEVICE picks a device by its index in the Vulkan list
+   * (0, 1, ...) or by part of its name, case-insensitive ("intel",
+   * "nvidia", "amd"). Without it the highest scoring device wins. */
+  const char* want = getenv("PYMOL_RAY_GPU_DEVICE");
+  if (want && !*want)
+    want = nullptr;
+  int want_index = -1;
+  if (want) {
+    char* end = nullptr;
+    long v = strtol(want, &end, 10);
+    if (end && !*end && v >= 0)
+      want_index = (int) v;
+  }
+  auto name_matches = [](const char* name, const char* sub) {
+    std::string a(name), b(sub);
+    for (auto& c : a)
+      c = (char) tolower((unsigned char) c);
+    for (auto& c : b)
+      c = (char) tolower((unsigned char) c);
+    return a.find(b) != std::string::npos;
+  };
   int best = -1;
   VkPhysicalDeviceProperties best_props{};
-  for (auto d : devs) {
+  m_device_list.clear();
+  for (uint32_t di = 0; di < ndev; ++di) {
+    auto d = devs[di];
     VkPhysicalDeviceProperties p;
     vk.vkGetPhysicalDeviceProperties(d, &p);
+    m_device_list += std::to_string(di) + ": " + p.deviceName + "\n";
     uint32_t nq = 0;
     vk.vkGetPhysicalDeviceQueueFamilyProperties(d, &nq, nullptr);
     std::vector<VkQueueFamilyProperties> qs(nq);
@@ -304,12 +330,25 @@ bool VulkanBackend::init(std::string& error)
     if (qf < 0)
       continue;
     int s = score(p.deviceType);
+    if (want) {
+      bool hit = want_index >= 0 ? (int) di == want_index
+                                 : name_matches(p.deviceName, want);
+      if (!hit)
+        continue;
+      s += 100; /* first match wins among equal picks */
+    }
     if (s > best) {
       best = s;
       m_phys = d;
       m_queue_family = (uint32_t) qf;
       best_props = p;
     }
+  }
+  if (want && !m_phys) {
+    error = std::string("PYMOL_RAY_GPU_DEVICE=") + want +
+            " matches no Vulkan device with a compute queue. Devices:\n" +
+            m_device_list;
+    return false;
   }
   if (!m_phys) {
     error = "no Vulkan device with a compute queue";
