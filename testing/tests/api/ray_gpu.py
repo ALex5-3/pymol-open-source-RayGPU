@@ -151,6 +151,44 @@ class TestRayGpu(testing.PyMOLTestCase):
         cmd.set('orthoscopic', 0)
         self._compare()
 
+    def _ellipsoids(self, scale=1.0):
+        # axes (unit vectors times length) are orthogonal, the longest one has
+        # length 1 like in the ellipsoid representation; the radius scales it
+        ell = []
+        axes = ([1.0, 0.0, 0.0], [0.0, 0.6, 0.8], [0.0, -0.8, 0.6])
+        for k in range(12):
+            x, y, z = (k % 4) * 4.0, (k // 4) * 4.0, (k % 3) * 2.0
+            lens = [(1.0, 0.5, 0.3), (0.4, 1.0, 0.7), (0.6, 0.3, 1.0)][k % 3]
+            ell += [6.0, 0.2 + 0.06 * k, 0.4, 1.0 - 0.06 * k]
+            ell += [18.0, x, y, z, 1.2 + 0.1 * k]
+            for a, l in zip(axes, lens):
+                ell += [v * l * scale for v in a]
+        cmd.load_cgo(ell, 'ell')
+        cmd.orient('ell')
+        cmd.turn('x', 25)
+        cmd.turn('y', 15)
+
+    def testEllipsoids(self):
+        self._ellipsoids()
+        cmd.set('orthoscopic', 1)
+        self._compare()
+
+    def testEllipsoidsPerspective(self):
+        self._ellipsoids()
+        cmd.set('orthoscopic', 0)
+        self._compare()
+
+    def testTransparentEllipsoids(self):
+        self._ellipsoids()
+        cmd.set('cgo_transparency', 0.5)
+        cmd.set('orthoscopic', 1)
+        self._compare()
+
+    def testFallbackLongEllipsoidAxes(self):
+        # axes longer than 1 stick out of the bounding radius: CPU only
+        self._ellipsoids(scale=1.5)
+        self._compare(count=0)
+
     def testFallbackInteriorColor(self):
         # ray_interior_color is not on the GPU yet: falls back, images identical
         self._scene('surface')

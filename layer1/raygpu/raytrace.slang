@@ -24,6 +24,7 @@
 #define PRIM_CYLINDER 2
 #define PRIM_TRIANGLE 3
 #define PRIM_SAUSAGE  4
+#define PRIM_ELLIPSOID 6
 #define PRIM_CONE     7
 
 #define CAP_NONE  0
@@ -44,9 +45,13 @@ struct GPrim {
   // cylinder:  c = (perp0, perp1, cap1, cap2)
   // cone:      a = start point, radius there; b = unit axis, length;
   //            c = (radius at the end, unused, cap1, cap2)
+  // ellipsoid: a = center, bounding radius; b = unit axis 1, its length;
+  //            c = unit axis 2, its length; axis 3 = cross(axis 1, axis 2)
+  //            with its length in asfloat(d.z)
   // triangle:  c = edge 2 (v2 - v0), valid (det not ~0)
   float4 c;
-  // x = type, y = shading id (CPU primitive index), z = cull flag,
+  // x = type, y = shading id (CPU primitive index), z = cull flag
+  // (triangles) or axis 3 length (ellipsoids),
   // w = asuint(primitive transparency)
   uint4 d;
 };
@@ -84,7 +89,7 @@ struct Params {
   int4   dims;      // width, height, mode (0 trace, 1 edge pass), n_basis
   int4   box;       // x_start, x_stop, y_start, y_stop
   int4   flags;     // shadows, two_sided, orig_opaque_back, fog_flag
-  int4   flags2;    // fog_range_flag, unused, can_hit (max_pass > 0), edge cutoff
+  int4   flags2;    // fog_range_flag, has ellipsoids, can_hit (max_pass > 0), edge cutoff
   int4   flags3;    // perspective, spec_local, n_lights, spec_count
   uint4  words;     // background, fore_mask, unused, unused
   float4 view;      // vol0, vol2, invWdthRange, invHgtRange
@@ -495,6 +500,93 @@ bool cone_line_to_sphere_capped(float3 base, float3 ray, float3 p0, float3 dir,
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Ellipsoids (LineClipEllipsoidPoint): the ray is mapped into the space where
+// the ellipsoid is a sphere of the bounding radius, intersected there, and
+// the distance mapped back.
+
+float3 ellipsoid_axis3(GPrim pr)
+{
+  return normalize_safe(cross(pr.b.xyz, pr.c.xyz));
+}
+
+float3 ellipsoid_scale(GPrim pr)
+{
+  return float3(pr.b.w, pr.c.w, asfloat(pr.d.z));
+}
+
+bool line_clip_ellipsoid_point(float3 base, float3 ray, float3 p0, float cutoff,
+                               float cutoff2, float3 scale, float3 n1, float3 n2,
+                               float3 n3, out float dist)
+{
+  dist = 0.0;
+  float3 point_to_base = base - p0;
+  float s1 = dot(point_to_base, n1) / scale.x;
+  float s2 = dot(point_to_base, n2) / scale.y;
+  float s3 = dot(point_to_base, n3) / scale.z;
+  float3 scaled_base = p0;
+  scaled_base = (n1 * s1) + scaled_base;
+  scaled_base = (n2 * s2) + scaled_base;
+  scaled_base = (n3 * s3) + scaled_base;
+
+  s1 = dot(ray, n1) / scale.x;
+  s2 = dot(ray, n2) / scale.y;
+  s3 = dot(ray, n3) / scale.z;
+  float3 scaled_ray = n1 * s1;
+  scaled_ray = (n2 * s2) + scaled_ray;
+  scaled_ray = (n3 * s3) + scaled_ray;
+  float d1 = length(scaled_ray);
+  scaled_ray = normalize_safe(scaled_ray);
+
+  float3 hyp = p0 - scaled_base;
+  float proj = dot(scaled_ray, hyp);
+  float3 opp = hyp - scaled_ray * proj;
+  if (abs(opp.x) > cutoff || abs(opp.y) > cutoff || abs(opp.z) > cutoff)
+    return false;
+  float opp_len_sq = dot(opp, opp);
+  if (!(opp_len_sq <= cutoff2))
+    return false;
+  dist = (proj - sqrt1(cutoff2 - opp_len_sq)) / d1;
+  return true;
+}
+
+// BasisGetEllipsoidNormal
+float3 ellipsoid_normal(GPrim pr, float3 impact, float3 center)
+{
+  float3 direct = normalize_safe(impact - center);
+  float3 n1 = pr.b.xyz;
+  float3 n2 = pr.c.xyz;
+  float3 n3 = ellipsoid_axis3(pr);
+  float3 scale = ellipsoid_scale(pr);
+  float s1 = (scale.x > 1e-8) ? dot(direct, n1) / (scale.x * scale.x) : 0.0;
+  float s2 = (scale.y > 1e-8) ? dot(direct, n2) / (scale.y * scale.y) : 0.0;
+  float s3 = (scale.z > 1e-8) ? dot(direct, n3) / (scale.z * scale.z) : 0.0;
+  float3 sn = n1 * s1;
+  sn = (n2 * s2) + sn;
+  sn = (n3 * s3) + sn;
+  return normalize_safe(sn);
+}
+
+// Ray along -Z (orthoscopic primary rays and shadow rays). Primary rays first
+// require the bounding sphere ahead of the ray origin (ZLineClipPoint),
+// shadow rays do not (ZLineClipPointNoZCheck).
+bool intersect_ellipsoid_z(GPrim pr, float3 base, bool primary, out float dist)
+{
+  dist = 0.0;
+  float radius = pr.a.w;
+  float r2 = radius * radius;
+  float3 hyp = pr.a.xyz - base;
+  if (abs(hyp.x) > radius || abs(hyp.y) > radius)
+    return false;
+  if (primary && !(hyp.z < 0.0))
+    return false;
+  if (!(hyp.x * hyp.x + hyp.y * hyp.y <= r2))
+    return false;
+  return line_clip_ellipsoid_point(base, float3(0.0, 0.0, -1.0), pr.a.xyz, radius, r2,
+                                   ellipsoid_scale(pr), pr.b.xyz, pr.c.xyz,
+                                   ellipsoid_axis3(pr), dist);
+}
+
 bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fudge1,
                     out float dist, out float tri1, out float tri2,
                     out float3 sph)
@@ -523,6 +615,9 @@ bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fud
     tri2 = t2;
     return true;
   }
+
+  if (type == PRIM_ELLIPSOID)
+    return intersect_ellipsoid_z(pr, base, primary, dist);
 
   float3 center = pr.a.xyz;
   float r2 = radius * radius;
@@ -758,6 +853,16 @@ bool intersect_prim_ray(GPrim pr, float3 base, float3 ray, float fudge0, float f
     return true;
   }
 
+  if (type == PRIM_ELLIPSOID) {
+    float r2e = radius * radius;
+    float bound;
+    if (!line_clip_point(base, ray, pr.a.xyz, radius, r2e, bound))
+      return false;
+    return line_clip_ellipsoid_point(base, ray, pr.a.xyz, radius, r2e,
+                                     ellipsoid_scale(pr), pr.b.xyz, pr.c.xyz,
+                                     ellipsoid_axis3(pr), dist);
+  }
+
   float3 center = pr.a.xyz;
   float asum = 0.0;
   if (type == PRIM_CYLINDER) {
@@ -840,6 +945,8 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
   h.sph = float3(0.0, 0.0, 0.0);
 
   float back = P.clip.y;
+  // BasisHitOrthoscopic accepts ellipsoid hits from dist 0 on, not from front
+  float node_front = (P.flags2.y != 0) ? min(front, 0.0) : front;
 
   // The BVH builder limits depth to 48, so the stack never exceeds 49.
   uint stack[64];
@@ -854,7 +961,7 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
     // dist range covered by the node
     float dnear = base.z - node.bmax.z;
     float dfar = base.z - node.bmin.z;
-    if (dnear > h.dist || dfar < front || dnear > back)
+    if (dnear > h.dist || dfar < node_front || dnear > back)
       continue;
 
     uint first = asuint(node.bmin.w);
@@ -881,7 +988,8 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
       float3 sph;
       if (!intersect_prim(pr, base, true, P.fudge.x, P.fudge.y, dist, t1, t2, sph))
         continue;
-      if ((dist < h.dist) && (dist >= front) && (dist <= back) &&
+      float lo = (pr.d.x == PRIM_ELLIPSOID) ? 0.0 : front;
+      if ((dist < h.dist) && (dist >= lo) && (dist <= back) &&
           !sausage_excluded(pr, dist, excl_trans)) {
         h.index = int(first + k);
         h.dist = dist;
@@ -1112,8 +1220,11 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
     }
     flat_dotgle = persp ? -dot(ray, s.nf.xyz) : s.nf.z;
   } else {
-    sn = normalize_safe(impact - h.sph);
-    if (type == PRIM_SPHERE)
+    if (type == PRIM_ELLIPSOID)
+      sn = ellipsoid_normal(pr, impact, h.sph);
+    else
+      sn = normalize_safe(impact - h.sph);
+    if (type == PRIM_SPHERE || type == PRIM_ELLIPSOID)
       fc = s.c1.xyz;
     else
       fc = (s.c1.xyz * (1.0 - h.tri1)) + (s.c2.xyz * h.tri1);
