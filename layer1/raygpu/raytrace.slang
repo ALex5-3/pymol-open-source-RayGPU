@@ -43,7 +43,8 @@ struct GPrim {
   // cylinder:  c = (perp0, perp1, cap1, cap2)
   // triangle:  c = edge 2 (v2 - v0), valid (det not ~0)
   float4 c;
-  // x = type, y = shading id, z = cull flag, w = unused
+  // x = type, y = shading id (CPU primitive index), z = cull flag,
+  // w = asuint(primitive transparency)
   uint4 d;
 };
 
@@ -59,7 +60,7 @@ struct GShade {
   float4 c2;      // rgb (cylinder end 2, triangle vertex 1)
   float4 c3;      // rgb (triangle vertex 2)
   float4 nf;      // triangle face normal
-  float4 n0;      // triangle vertex normals
+  float4 n0;      // triangle vertex normals, w = vertex transparency
   float4 n1;
   float4 n2;
   float4 v1;      // triangle vertices 1 and 2 (vertex 0 is in GPrim.a)
@@ -91,7 +92,14 @@ struct Params {
   float4 shade2;    // spec_reflect, spec_power, spec_direct, spec_direct_power
   float4 fog;       // fog, fog_start, inv1minusFogStart, unused
   float4 bkrd;      // background rgb in 0..1 (gamma adjusted), unused
-  float4 edge;      // edge_width, edge_height, unused, unused
+  float4 edge;      // edge_width, edge_height, persist_cutoff,
+                    // outline disco_f before the gain (the CPU scales the
+                    // three lower disco thresholds from that one)
+  int4   flags4;    // max_pass, trans_shadows, combine layers, trans_cont_flag
+  float4 trans0;    // trans_cont, inv_trans_cont, trans_spec, trans_spec_cut
+  float4 trans1;    // trans_spec_scale, trans_oblique, oblique_power, trans_cutoff
+  float4 post0;     // outline pass: slope_f, depth_f, disco_f, fog (clamped to 1)
+  int4   post1;     // outline pass: ray_trace_mode, trace_word, fog_flag, unused
 };
 
 [[vk::binding(0, 0)]] cbuffer ParamsBlock { Params P; };
@@ -104,6 +112,8 @@ struct Params {
 [[vk::binding(7, 0)]] RWStructuredBuffer<float> depthBuf;
 [[vk::binding(8, 0)]] StructuredBuffer<uint>    edging;
 [[vk::binding(9, 0)]] StructuredBuffer<GLight>  lights;
+[[vk::binding(10, 0)]] RWStructuredBuffer<float> deltaBuf;   // outline pass
+[[vk::binding(11, 0)]] RWStructuredBuffer<float> depthTmp;   // outline pass
 
 // ---------------------------------------------------------------------------
 // Small helpers that copy PyMOL's semantics
@@ -627,7 +637,29 @@ float ray_box(float3 base, float3 inv, float3 bmin, float3 bmax, float tmax)
   return (tn <= tf) ? tn : FLT_BIG;
 }
 
-Hit trace_primary_ortho(float3 base)
+float prim_trans(GPrim pr) { return asfloat(pr.d.w); }
+
+// Primary hit filter shared by both cameras (BasisHitOrthoscopic and
+// BasisHitPerspective): skips the last two primitives hit by this ray, fully
+// transparent primitives, and transparent sausages in front of excl_trans
+// (a ray carried through a stick).
+bool primary_skip(GPrim pr, int except1, int except2)
+{
+  int sid = int(pr.d.y);
+  return (sid == except1) || (sid == except2) || (prim_trans(pr) == 1.0);
+}
+
+bool sausage_excluded(GPrim pr, float dist, float excl_trans)
+{
+  return (excl_trans != 0.0) && (pr.d.x == PRIM_SAUSAGE) &&
+         (prim_trans(pr) > 0.0) && (dist < excl_trans);
+}
+
+// Orthoscopic: rays along -Z from (x, y, 0); hits accepted for
+// front <= dist <= back, where front moves to the previous hit on later
+// passes through transparent surfaces.
+Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
+                        float excl_trans)
 {
   Hit h;
   h.index = -1;
@@ -636,7 +668,6 @@ Hit trace_primary_ortho(float3 base)
   h.tri2 = 0.0;
   h.sph = float3(0.0, 0.0, 0.0);
 
-  float front = P.clip.x;
   float back = P.clip.y;
 
   // The BVH builder limits depth to 48, so the stack never exceeds 49.
@@ -673,11 +704,14 @@ Hit trace_primary_ortho(float3 base)
 
     for (uint k = 0u; k < count; k++) {
       GPrim pr = camPrims[first + k];
+      if (primary_skip(pr, except1, except2))
+        continue;
       float dist, t1, t2;
       float3 sph;
       if (!intersect_prim(pr, base, true, P.fudge.x, P.fudge.y, dist, t1, t2, sph))
         continue;
-      if ((dist < h.dist) && (dist >= front) && (dist <= back)) {
+      if ((dist < h.dist) && (dist >= front) && (dist <= back) &&
+          !sausage_excluded(pr, dist, excl_trans)) {
         h.index = int(first + k);
         h.dist = dist;
         h.tri1 = t1;
@@ -689,9 +723,11 @@ Hit trace_primary_ortho(float3 base)
   return h;
 }
 
-// Perspective: base on the front plane, unit direction 'ray', hits accepted
-// for 0 <= dist <= back_dist (BasisHitPerspective).
-Hit trace_primary_persp(float3 base, float3 ray, float back_dist)
+// Perspective: base on the front plane (or nudged past the previous hit),
+// unit direction 'ray', hits accepted for 0 <= dist <= back_dist
+// (BasisHitPerspective).
+Hit trace_primary_persp(float3 base, float3 ray, float back_dist, int except1,
+                        int except2, float excl_trans)
 {
   Hit h;
   h.index = -1;
@@ -731,11 +767,14 @@ Hit trace_primary_persp(float3 base, float3 ray, float back_dist)
 
     for (uint k = 0u; k < count; k++) {
       GPrim pr = camPrims[first + k];
+      if (primary_skip(pr, except1, except2))
+        continue;
       float dist, t1, t2;
       float3 sph;
       if (!intersect_prim_ray(pr, base, ray, P.fudge.x, P.fudge.y, dist, t1, t2, sph))
         continue;
-      if ((dist < h.dist) && (dist >= 0.0) && (dist <= back_dist)) {
+      if ((dist < h.dist) && (dist >= 0.0) && (dist <= back_dist) &&
+          !sausage_excluded(pr, dist, excl_trans)) {
         h.index = int(first + k);
         h.dist = dist;
         h.tri1 = t1;
@@ -747,10 +786,17 @@ Hit trace_primary_persp(float3 base, float3 ray, float back_dist)
   return h;
 }
 
-// Any opaque hit along -Z in a light's space, excluding one shading id.
+// Shadow ray along -Z in a light's space, excluding one shading id
+// (BasisHitShadow without nearest_shadow). Returns 'lit': 0 for an opaque
+// blocker, sqrt of the most opaque transparent blocker's transparency with
+// ray_transparency_shadows, 1 when nothing blocks the light.
 // Node and prim indices in a light's tree are relative to its offsets.
-bool trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
+float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
 {
+  bool trans_shadows = (P.flags4.y != 0);
+  bool found = false;
+  float r_trans = 1.0;
+
   uint stack[64];
   int sp = 0;
   stack[sp++] = 0u;
@@ -775,15 +821,32 @@ bool trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
       GPrim pr = lightPrims[prim0 + first + k];
       if (pr.d.y == exclude)
         continue;
+      float ptrans = prim_trans(pr);
       float dist, t1, t2;
       float3 sph;
       if (!intersect_prim(pr, base, false, P.fudge.x, P.fudge.y, dist, t1, t2, sph))
         continue;
-      if (dist > -kR_SMALL4)
-        return true;
+      if (!(dist > -kR_SMALL4))
+        continue;
+      float trans = 0.0;
+      if (ptrans != 0.0) {
+        if (pr.d.x == PRIM_TRIANGLE) {
+          GShade s = shades[pr.d.y];
+          trans = (s.n1.w * t1) + (s.n2.w * t2) + (s.n0.w * (1.0 - (t1 + t2)));
+        } else {
+          trans = ptrans;
+        }
+      }
+      if (trans == 0.0)
+        return 0.0;            // opaque: pow(0, 0.5)
+      // without ray_transparency_shadows transparent primitives cast none
+      if (trans_shadows && (r_trans > trans)) {
+        r_trans = trans;
+        found = true;
+      }
     }
   }
-  return false;
+  return found ? pow(r_trans, 0.5) : 1.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -831,33 +894,14 @@ uint pack_rgba(float4 fc, bool opaque)
   return (cc3 << 24) | (cc2 << 16) | (cc1 << 8) | cc0;
 }
 
-// Trace and shade one sample. Returns the packed pixel. 'missWord' is what
-// a miss produces (background for the main pass, 0 for edge samples).
-uint shade_sample(float bx, float by, uint missWord, out float depthOut)
+// Shade one primary hit: the body of the RayTraceThread pass loop for a hit.
+// Returns the color (rgb, alpha) before packing. Also returns the hit's
+// transparency, surface normal and impact point, and updates ffact and
+// first_excess like the CPU does across passes.
+float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
+                 inout float first_excess, inout float ffact,
+                 out float trans, out float3 sn, out float3 impact)
 {
-  depthOut = 0.0;
-  if (P.flags2.z == 0)
-    return missWord;
-
-  bool persp = (P.flags3.x != 0);
-  float front = P.clip.x;
-  float3 base;
-  float3 ray;
-  Hit h;
-  if (persp) {
-    // eye at the origin, rays start on the front plane
-    base = float3(bx, by, -front);
-    ray = normalize_safe(base);
-    float back_dist = -(P.clip.y + base.z) / ray.z;
-    h = trace_primary_persp(base, ray, back_dist);
-  } else {
-    base = float3(bx, by, 0.0);
-    ray = float3(0.0, 0.0, -1.0);
-    h = trace_primary_ortho(base);
-  }
-  if (h.index < 0)
-    return missWord;
-
   GPrim pr = camPrims[h.index];
   uint sid = pr.d.y;
   GShade s = shades[sid];
@@ -866,17 +910,25 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
   bool no_lighting = (s.c1.w != 0.0);
   int n_basis = no_lighting ? 0 : P.dims.w;
   bool opaque = (P.flags.z != 0);
+  bool two_sided = (P.flags.y != 0);
+  float front = P.clip.x;
+  float inv_trans_cont = P.trans0.y;
 
-  float3 impact = base + ray * h.dist;
+  trans = prim_trans(pr);
+  if ((trans != 0.0) && (P.flags4.w != 0))
+    trans = pow(trans, inv_trans_cont);
+
+  impact = base + ray * h.dist;
   if (!persp)
     impact = float3(base.x, base.y, base.z - h.dist);
-  float3 sn;
   float3 fc;
   float flat_dotgle;
 
   if (type == PRIM_TRIANGLE) {
     float w2 = 1.0 - (h.tri1 + h.tri2);
     fc = (s.c2.xyz * h.tri1) + (s.c3.xyz * h.tri2) + (s.c1.xyz * w2);
+    trans = (s.n1.w * h.tri1) + (s.n2.w * h.tri2) + (s.n0.w * w2);
+    trans = pow(trans, inv_trans_cont);
     sn = s.n1.xyz * h.tri1;
     sn = s.n2.xyz * h.tri2 + sn;
     sn = s.n0.xyz * w2 + sn;
@@ -897,9 +949,26 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     flat_dotgle = persp ? -dot(ray, sn) : sn.z;
   }
 
+  // ray_transparency_oblique
+  float trans_oblique = P.trans1.y;
+  if ((trans_oblique != 0.0) && (trans != 0.0)) {
+    if ((sn.z > 0.0) || two_sided) {
+      float of = abs(sn.z);
+      if (of != 1.0) {
+        if (of > 0.5)
+          of = 0.5 + 0.5 * (1.0 - pow((1.0 - of) * 2.0, P.trans1.z));
+        else
+          of = 0.5 * pow(of * 2.0, P.trans1.z);
+      }
+      trans *= (trans_oblique * of) + (1.0 - trans_oblique);
+      if (trans < 0.06)
+        trans = 0.06;          // don't allow transparent to become opaque
+    }
+  }
+
   // RayReflectAndTexture: dotgle = dot(dir, normal); the tracer negates it
   float dotgle = persp ? -dot(ray, sn) : sn.z;
-  if ((flat_dotgle < 0.0) && (P.flags.y != 0)) {
+  if ((flat_dotgle < 0.0) && two_sided) {
     dotgle = -dotgle;
     sn = -sn;
   }
@@ -936,8 +1005,7 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
       if (P.flags.x != 0 && L.off.z != 0u) {
         float3 sbase = mul_light(L, impact);
         sbase.z -= P.fudge.z;
-        if (trace_shadow(sbase, sid, L.off.x, L.off.y))
-          lit = 0.0;             // pow(trans = 0, 0.5)
+        lit = trace_shadow(sbase, sid, L.off.x, L.off.y);
       }
       if (lit > 0.0) {
         float d = -dot(sn, L.light.xyz);
@@ -986,9 +1054,13 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
   outc.xyz = bright * fc + excess;
   outc.w = 1.0;
 
+  float trans_spec = P.trans0.z;
+  float trans_spec_cut = P.trans0.w;
+  float trans_spec_scale = P.trans1.x;
+
   if ((n_basis != 0) && (P.flags.w != 0)) {
-    float ffact = persp ? (front + impact.z) * P.clip.w
-                        : (front - h.dist) * P.clip.w;
+    ffact = persp ? (front + impact.z) * P.clip.w
+                  : (front - h.dist) * P.clip.w;
     if (P.flags2.x != 0)
       ffact = (ffact - P.fog.y) * P.fog.z;
     ffact *= P.fog.x;
@@ -998,12 +1070,203 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
       outc.xyz = ffact * P.bkrd.xyz + outc.xyz * ffact1m;
       outc.w = 1.0;
     } else {
-      outc.w = ffact1m;          // * (1 - trans), trans is 0 here
+      outc.w = ffact1m * (1.0 - trans);
+    }
+    if (pass == 0) {
+      if (trans < trans_spec_cut)
+        first_excess = excess * ffact1m * trans_spec;
+      else
+        first_excess = excess * ffact1m * trans_spec * trans_spec_scale * (1.0 - trans);
+    } else {
+      outc.xyz += first_excess;  // "dubious?" in the CPU code
+    }
+  } else {
+    if (pass == 0) {
+      if (trans < trans_spec_cut)
+        first_excess = excess * trans_spec;
+      else
+        first_excess = excess * trans_spec * trans_spec_scale * (1.0 - trans);
+    } else {
+      outc.xyz += first_excess;
+    }
+    outc.w = opaque ? 1.0 : (1.0 - trans);
+  }
+  return outc;
+}
+
+uint byte_at(uint w, uint shift) { return (w >> shift) & 0xFFu; }
+
+// Blend the pixel of a later pass into the accumulated one. Operates on
+// the packed words byte by byte, exactly like the CPU (all four channels
+// are mixed the same way, the alpha byte is fixed up afterwards).
+uint blend_layers(uint pixel, uint last_pixel, bool hit, float mix_in, bool opaque)
+{
+  float persist_inv = 1.0 - mix_in;
+  float fc[4];
+  if (!opaque && !hit) {
+    // hit nothing: don't blend
+    for (int k = 0; k < 4; k++)
+      fc[k] = float(byte_at(last_pixel, uint(24 - 8 * k)));
+    if (P.flags4.w != 0) {     // unless we are increasing contrast
+      float m = 1.0 - float(byte_at(last_pixel, 24u)) / 255.0;
+      m = 1.0 - pow(m, P.trans0.x);
+      fc[0] = m * 255.0 + 0.499;
+    }
+  } else {
+    for (int k = 0; k < 4; k++) {
+      uint sh = uint(24 - 8 * k);
+      fc[k] = float(byte_at(pixel, sh)) * mix_in + float(byte_at(last_pixel, sh)) * persist_inv;
+    }
+    if (!opaque) {
+      // make sure opaque objects get opaque alpha
+      float o1 = float(byte_at(last_pixel, 24u)) / 255.0;
+      float o2 = float(byte_at(pixel, 24u)) / 255.0;
+      if (o1 < o2) {
+        float m = o1;
+        o1 = o2;
+        o2 = m;
+      }
+      float m = o1 + (1.0 - o1) * o2;
+      fc[0] = m * 255.0 + 0.499;
     }
   }
+  uint cc[4];
+  for (int k = 0; k < 4; k++)
+    cc[k] = min(uint(max(fc[k], 0.0)), 255u);
+  return (cc[0] << 24) | (cc[1] << 16) | (cc[2] << 8) | cc[3];
+}
 
-  depthOut = front + impact.z;
-  return pack_rgba(outc, opaque);
+// Trace and shade one sample, following primary rays through transparent
+// surfaces like the RayTraceThread pass loop. Returns the packed pixel.
+// 'missWord' is what a miss produces (background for the main pass, 0 for
+// edge samples).
+uint shade_sample(float bx, float by, uint missWord, out float depthOut)
+{
+  depthOut = 0.0;
+  int max_pass = P.flags4.x;
+  if (max_pass < 1)
+    return missWord;
+
+  bool persp = (P.flags3.x != 0);
+  bool opaque = (P.flags.z != 0);
+  bool fog_flag = (P.flags.w != 0);
+  bool trans_cont_flag = (P.flags4.w != 0);
+  float trans_cont = P.trans0.x;
+  float front = P.clip.x;
+
+  float3 base;
+  float3 ray;
+  if (persp) {
+    // eye at the origin, rays start on the front plane
+    base = float3(bx, by, -front);
+    ray = normalize_safe(base);
+  } else {
+    base = float3(bx, by, 0.0);
+    ray = float3(0.0, 0.0, -1.0);
+  }
+
+  uint pixel = missWord;
+  uint last_pixel = missWord;
+  int except1 = -1;
+  int except2 = -1;
+  float persist = 1.0;
+  float first_excess = 0.0;
+  float excl_trans = 0.0;
+  float new_front = front;
+  float ffact = 0.0;
+  float3 nudge = float3(0.0, 0.0, 0.0);
+
+  for (int pass = 0; (persist > 0.0001) && (pass <= max_pass); pass++) {
+    Hit h;
+    if (persp) {
+      if (pass > 0)
+        base = nudge + base;
+      float back_dist = -(P.clip.y + base.z) / ray.z;
+      h = trace_primary_persp(base, ray, back_dist, except1, except2, excl_trans);
+    } else {
+      h = trace_primary_ortho(base, new_front, except1, except2, excl_trans);
+    }
+    bool hit = (h.index >= 0);
+    bool pixel_flag = false;
+    float4 outc = float4(0.0, 0.0, 0.0, 0.0);
+    float trans = 0.0;
+    float3 sn = float3(0.0, 0.0, 1.0);
+    float3 impact = float3(0.0, 0.0, 0.0);
+
+    if (hit && (pass < max_pass)) {
+      pixel_flag = true;
+      if (!persp)
+        new_front = h.dist;
+      outc = shade_hit(h, base, ray, persp, pass, first_excess, ffact, trans, sn, impact);
+    } else if (pass > 0) {
+      // hit nothing on a later pass (or ran out of passes): background
+      hit = false;
+      outc.xyz = first_excess + P.bkrd.xyz;
+      outc.w = opaque ? 1.0 : 0.0;
+      ffact = 1.0;
+      pixel_flag = true;
+      if (trans_cont_flag)
+        persist = pow(persist, trans_cont);
+    } else {
+      hit = false;
+    }
+
+    if (pixel_flag)
+      pixel = pack_rgba(outc, opaque);
+
+    if ((pass > 0) && (persist < 1.0)) {
+      float mix_in;
+      if (hit) {
+        if (fog_flag) {
+          if (trans_cont_flag && (ffact > 0.5)) {
+            mix_in = 2.0 * (persist * (1.0 - ffact) +
+                            (pow(persist, trans_cont) * (ffact - 0.5))) *
+                     (1.0 - trans * ffact);
+          } else {
+            mix_in = persist * (1.0 - trans * ffact);
+          }
+        } else {
+          mix_in = persist * (1.0 - trans);
+        }
+      } else {
+        mix_in = persist;
+      }
+      pixel = blend_layers(pixel, last_pixel, hit, mix_in, opaque);
+    }
+
+    if (hit && (trans < P.trans1.w) && (persist > P.edge.z))
+      depthOut = front + impact.z;
+
+    if (!hit)
+      break;
+
+    GPrim pr = camPrims[h.index];
+    if (pr.d.x == PRIM_SAUSAGE) {
+      // carry the ray through the stick
+      if (persp)
+        excl_trans = (2.0 * sn.z * pr.a.w / ray.z);
+      else
+        excl_trans = new_front + (2.0 * sn.z * pr.a.w);
+    }
+
+    if (P.flags4.z != 0) {
+      persist = persist * trans;
+    } else {
+      bool no_lighting = (shades[pr.d.y].c1.w != 0.0);
+      if (!no_lighting && (persist < 0.9999) && (trans > 0.05)) {
+        pixel = last_pixel;    // don't combine transparent surfaces
+      } else {
+        persist = persist * trans;
+      }
+    }
+
+    if (persp)
+      nudge = ray * (h.dist + 0.00001);
+    last_pixel = pixel;
+    except2 = except1;
+    except1 = int(pr.d.y);
+  }
+  return pixel;
 }
 
 // find_edge from Ray.cpp: color and depth discontinuity test on the pass 1
@@ -1064,6 +1327,188 @@ float round_pymol(float f)
   return float(int(f + 0.49999));
 }
 
+// ---------------------------------------------------------------------------
+// ray_trace_mode outlines: the image space pass at the end of RayRender,
+// split into three steps (dims.z 2, 3 and 4) that each touch one pixel.
+
+#define R_SMALL4 0.0001
+
+// step 2: depth gradient (dz/dx, dz/dy, |gradient|) from the traced depth.
+// 'precise' keeps the compiler from fusing multiply-adds, so the edge
+// thresholds see the same values as the CPU.
+void outline_delta(int x, int y, int width, int height)
+{
+  int idx = y * width + x;
+  precise float d = depthBuf[idx];
+  precise float dzdx = 0.0;
+  precise float dzdy = 0.0;
+  bool xc = false;
+  bool yc = false;
+  precise float dd;
+  if (x > 0) {
+    dd = d - depthBuf[idx - 1];
+    dzdx += dd;
+    xc = true;
+  }
+  if (x < width - 1) {
+    dd = depthBuf[idx + 1] - d;
+    if (!xc || (abs(dd) > abs(dzdx)))
+      dzdx = dd;
+  }
+  if (y > 0) {
+    dd = d - depthBuf[idx - width];
+    dzdy += dd;
+    yc = true;
+  }
+  if (y < height - 1) {
+    dd = depthBuf[idx + width] - d;
+    if (!yc || (abs(dd) > abs(dzdy)))
+      dzdy = dd;
+  }
+  deltaBuf[3 * idx] = dzdx;
+  deltaBuf[3 * idx + 1] = dzdy;
+  precise float g2 = dzdx * dzdx + dzdy * dzdy;
+  deltaBuf[3 * idx + 2] = sqrt1(g2);
+}
+
+// step 3 (run three times with fog): fill empty depth pixels from their
+// neighbors so the fog of an outline drawn next to an object has a depth.
+void outline_fill(int x, int y, int width, int height)
+{
+  int idx = y * width + x;
+  precise float v = depthBuf[idx];
+  precise float outv = v;
+  if (abs(v) < R_SMALL4) {
+    precise float dep = 0.0;
+    int cnt = 0;
+    precise float q;
+    if (x > 0) {
+      q = depthBuf[idx - 1];
+      if (abs(q) > R_SMALL4) { dep += q; cnt++; }
+    }
+    if (x < width - 1) {
+      q = depthBuf[idx + 1];
+      if (abs(q) > R_SMALL4) { dep += q; cnt++; }
+    }
+    if (y > 0) {
+      q = depthBuf[idx - width];
+      if (abs(q) > R_SMALL4) { dep += q; cnt++; }
+    }
+    if (y < height - 1) {
+      q = depthBuf[idx + width];
+      if (abs(q) > R_SMALL4) { dep += q; cnt++; }
+    }
+    outv = (cnt > 0) ? dep / float(cnt) : 0.0;
+  }
+  depthTmp[idx] = outv;
+}
+
+// step 4: edge test on the gradients and outline / mode 2 / mode 3 output
+void outline_draw(int x, int y, int width, int height)
+{
+  int idx = y * width + x;
+  precise float dx = deltaBuf[3 * idx];
+  precise float dy = deltaBuf[3 * idx + 1];
+  precise float dz = deltaBuf[3 * idx + 2];
+  precise float max_slope = 0.0;
+  precise float max_depth = 0.0;
+  precise float min_dot = 1.0;
+  precise float max_dz = 0.0;
+  precise float max_pz = 0.0;
+  // Out of range neighbors reuse the previous neighbor's values, like the
+  // CPU loop (which carries them over from the previous pixel; those border
+  // pixels are cropped by the antialias downsample).
+  precise float px = 0.0, py = 0.0, pz = 0.0;
+  for (int i = 0; i < 8; i++) {
+    int ox = 0, oy = 0;
+    bool ok = false;
+    if (i == 0)      { ox = -1; oy = 0;  ok = (x > 0); }
+    else if (i == 1) { ox = 1;  oy = 0;  ok = (x < width - 1); }
+    else if (i == 2) { ox = 0;  oy = -1; ok = (y > 0); }
+    else if (i == 3) { ox = 0;  oy = 1;  ok = (y < height - 1); }
+    else if (i == 4) { ox = -1; oy = -1; ok = (x > 0) && (y > 0); }
+    else if (i == 5) { ox = -1; oy = 1;  ok = (x > 0) && (y < height - 1); }
+    else if (i == 6) { ox = 1;  oy = -1; ok = (y > 0) && (x < width - 1); }
+    else             { ox = 1;  oy = 1;  ok = (y < height - 1) && (x < width - 1); }
+    if (ok) {
+      int n = idx + oy * width + ox;
+      px = deltaBuf[3 * n];
+      py = deltaBuf[3 * n + 1];
+      pz = deltaBuf[3 * n + 2];
+    }
+    precise float ddx = dx - px;
+    precise float ddy = dy - py;
+    precise float diff = ddx * ddx + ddy * ddy;
+    if (max_depth < diff)
+      max_depth = diff;
+    if ((dz > R_SMALL4) && (pz > R_SMALL4)) {
+      precise float dot = (dx / dz) * (px / pz) + (dy / dz) * (py / pz);
+      if (dot < min_dot) {
+        min_dot = dot;
+        max_dz = dz;
+        max_pz = pz;
+      }
+    }
+    diff = abs(dz - pz);
+    if (diff > max_slope)
+      max_slope = diff;
+  }
+
+  precise float slope_f = P.post0.x;
+  precise float depth_f = P.post0.y;
+  precise float disco_f = P.post0.z;
+  precise float disco_raw = P.edge.w;
+  precise float disco_f_625 = disco_raw * 0.625;
+  precise float disco_f_5 = disco_raw * 0.5;
+  precise float disco_f_45 = disco_raw * 0.45;
+  int mode = P.post1.x;
+  uint trace_word = uint(P.post1.y);
+  uint background = P.words.x;
+
+  bool edge = (max_slope > slope_f) || (max_depth > depth_f) ||
+      ((min_dot < 0.08) && ((max_dz > disco_f) || (max_pz > disco_f))) ||
+      ((min_dot < 0.4) && ((max_dz > disco_f_625) || (max_pz > disco_f_625))) ||
+      ((min_dot < 0.25) && ((max_dz > disco_f_5) || (max_pz > disco_f_5))) ||
+      ((min_dot < -0.25) && ((max_dz > disco_f_45) && (max_pz > disco_f_45)));
+
+  if (edge) {
+    if (P.post1.z != 0) {
+      precise float ffact = depthBuf[idx] * P.clip.w;
+      if (P.flags2.x != 0)
+        ffact = (ffact - P.fog.y) * P.fog.z;
+      ffact *= P.post0.w;
+      ffact = clamp(ffact, 0.0, 1.0);
+      float ffact1m = 1.0 - ffact;
+      float fc[4];
+      if (P.flags.z != 0) {
+        for (int k = 0; k < 4; k++) {
+          uint sh = uint(24 - 8 * k);
+          fc[k] = float(byte_at(background, sh)) * ffact +
+                  float(byte_at(trace_word, sh)) * ffact1m;
+        }
+      } else {
+        // transparent background: fog goes into alpha
+        fc[1] = float(byte_at(trace_word, 16u));
+        fc[2] = float(byte_at(trace_word, 8u));
+        fc[0] = float(byte_at(background, 24u)) * ffact +
+                float(byte_at(trace_word, 24u)) * ffact1m;
+        fc[3] = float(byte_at(trace_word, 0u));
+      }
+      uint cc[4];
+      for (int k = 0; k < 4; k++)
+        cc[k] = min(uint(max(fc[k], 0.0)), 255u);
+      image[idx] = (cc[0] << 24) | (cc[1] << 16) | (cc[2] << 8) | cc[3];
+    } else {
+      image[idx] = trace_word;
+    }
+  } else if (mode == 2) {
+    image[idx] = background;   // only draw edges
+  } else if (mode == 3) {
+    uint q = image[idx] & 0xC0C0C0C0u;   // quantize
+    image[idx] = q | (q >> 2) | (q >> 4) | (q >> 6);
+  }
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
@@ -1075,6 +1520,18 @@ void main(uint3 tid : SV_DispatchThreadID)
     return;
 
   int idx = y * width + x;
+  if (P.dims.z == 2) {
+    outline_delta(x, y, width, height);
+    return;
+  }
+  if (P.dims.z == 3) {
+    outline_fill(x, y, width, height);
+    return;
+  }
+  if (P.dims.z == 4) {
+    outline_draw(x, y, width, height);
+    return;
+  }
   bool inBox = (x >= P.box.x) && (x < P.box.y) && (y >= P.box.z) && (y < P.box.w);
 
   float px = ((float(x) + 0.5 + P.clip.z) * P.view.z) + P.view.x;

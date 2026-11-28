@@ -1,6 +1,6 @@
 # GPU ray tracing (`ray_gpu`)
 
-GPU path for `ray`/`png ray=1` (milestones 1 and 2). Off by default:
+GPU path for `ray`/`png ray=1` (milestones 1 to 3). Off by default:
 
     set ray_gpu, 1
 
@@ -10,8 +10,9 @@ GPU path for `ray`/`png ray=1` (milestones 1 and 2). Off by default:
 transforms (`RayExpandPrimitives`, `RayTransformFirst`, `RayTransformBasis`).
 At that point, when `ray_gpu` is on, it calls `RayGPURender`
 (layer1/RayGPU.cpp). If that returns true the voxel maps, `RayTraceThread`
-and the edge oversampling pass are skipped. The antialias downsample
-(`RayAntiThread`) still runs on the CPU, on the supersampled GPU image.
+and the edge oversampling pass are skipped, and with `ray_trace_mode` so is
+the CPU outline pass. The antialias downsample (`RayAntiThread`) still runs
+on the CPU, on the supersampled GPU image.
 
 `RayGPURender`:
 
@@ -25,7 +26,10 @@ and the edge oversampling pass are skipped. The antialias downsample
 4. runs the kernel `raytrace.slang` through the Vulkan backend: pass 1 traces
    one sample per (supersampled) pixel and writes color and depth, pass 2
    re-traces pixels that `find_edge` flags (`ray_oversample_cutoff`) with the
-   same four offsets as the CPU.
+   same four offsets as the CPU. With `ray_trace_mode` three more steps run
+   the outline pass of `RayRender`: depth gradients, the depth fill used for
+   fog (three times), and the edge test that draws outlines (mode 1), edges
+   only (mode 2) or quantized colors with edges (mode 3).
 
 Shadow rays and orthoscopic primary rays run along -Z of their basis,
 exactly like the CPU tracer, so the hit routines are direct ports of
@@ -34,8 +38,11 @@ test in `BasisHitOrthoscopic` / `BasisHitShadow`. Perspective primary rays
 start on the front plane and point away from the eye at the origin, using
 ports of `LineToSphere`, `LineToSphereCapped`, `LineClipPoint` and the
 triangle test in `BasisHitPerspective`, with a general slab test for the BVH.
-Shading is a port of the opaque, single pass branch of `RayTraceThread`,
-looping over all lights for shadows and specular.
+Shading is a port of the pass loop of `RayTraceThread`: each primary ray
+continues through transparent surfaces (excluding the last two primitives
+it hit, up to `ray_max_passes`), and the layers are blended byte by byte like
+the CPU does. Shadows loop over all lights, and transparent primitives cast
+partial shadows with `ray_transparency_shadows`.
 
 ## Supported on the GPU
 
@@ -50,11 +57,20 @@ looping over all lights for shadows and specular.
 * `two_sided_lighting`, back face culling, `no_lighting` primitives
 * transparent (alpha) and opaque solid backgrounds
 * `antialias` 0 to 4 (supersampling plus edge oversampling)
+* transparency of every supported primitive (`transparency`,
+  `cartoon_transparency`, `stick_transparency`, `sphere_transparency`, per
+  vertex transparency of triangles), `transparency_mode` 1 to 3,
+  `ray_transparency_shadows`, `ray_transparency_specular`,
+  `ray_transparency_spec_cut`, `ray_transparency_contrast`,
+  `ray_transparency_oblique`, `ray_trace_trans_cutoff`,
+  `ray_trace_persist_cutoff`, `ray_max_passes`
+* `ray_trace_mode` 1 to 3 outlines (`ray_trace_color`, `ray_trace_gain`,
+  `ray_trace_slope_factor`, `ray_trace_depth_factor`,
+  `ray_trace_disco_factor`), with fog
 
 ## Falls back to the CPU
 
-`ray_trace_mode` outlines, any transparency, labels, ellipsoids, cones, `ray_texture`, color ramps,
-`ray_interior_color`, gradient or image backgrounds, chromadepth,
+labels, ellipsoids, cones, `ray_texture`, color ramps, `ray_interior_color`, gradient or image backgrounds, chromadepth,
 `ray_blend_colors`, `ray_volume`, `ray_shadow_decay_factor`,
 `ray_clip_shadows`, big endian hosts.
 

@@ -37,6 +37,8 @@ struct RayGPURenderArgs {
   int ray_trace_mode = 0;
   int n_light = 0;
   float fov = 0.0F;              /* perspective field of view (degrees) */
+  unsigned int trace_word = 0;   /* packed ray_trace_color (outlines) */
+  bool outline_done = false;     /* out: the GPU also ran the outline pass */
 };
 
 /*
@@ -44,7 +46,7 @@ struct RayGPURenderArgs {
  * (still supersampled) image. Returns false, without touching the image,
  * when the scene or settings need the CPU tracer or no GPU is usable.
  */
-bool RayGPURender(CRay* I, const RayGPURenderArgs& args);
+bool RayGPURender(CRay* I, RayGPURenderArgs& args);
 
 /* Name of the GPU in use (empty if none was initialized). */
 std::string RayGPUDeviceName();
@@ -106,8 +108,13 @@ struct GParams {
   float fog[4];
   float bkrd[4];
   float edge[4];
+  int32_t flags4[4];
+  float trans0[4];
+  float trans1[4];
+  float post0[4];
+  int32_t post1[4];
 };
-static_assert(sizeof(GParams) == 15 * 16, "GParams layout");
+static_assert(sizeof(GParams) == 20 * 16, "GParams layout");
 
 /* Axis aligned box per primitive, used by the BVH builder. */
 struct AABB {
@@ -133,6 +140,8 @@ struct Frame {
   std::vector<GNode> light_nodes;  /* may be empty when shadows are off */
   std::vector<GLight> lights;      /* one per directional light, may be empty */
   std::vector<GShade> shades;
+  bool outline_pass = false;    /* ray_trace_mode: run steps 2 to 4 */
+  bool outline_fog = false;     /* with the depth fill (step 3, three times) */
   unsigned int* image = nullptr;  /* output, width * height */
   size_t width = 0, height = 0;
 };

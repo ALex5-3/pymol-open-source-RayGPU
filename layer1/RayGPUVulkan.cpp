@@ -111,7 +111,20 @@ enum Binding {
   B_DEPTH,
   B_EDGING,
   B_LIGHTS,
+  B_DELTA,  /* outline pass: depth gradients */
+  B_DEPTH2, /* outline pass: depth fill target */
   B_COUNT
+};
+
+/* Kernel steps, selected by GParams::dims[2]. Each gets its own copy of the
+ * parameters and its own descriptor set. */
+enum Step {
+  S_TRACE = 0,
+  S_EDGE,
+  S_OUTLINE_DELTA,
+  S_OUTLINE_FILL,
+  S_OUTLINE_DRAW,
+  S_COUNT
 };
 
 class VulkanBackend : public Backend
@@ -405,11 +418,11 @@ bool VulkanBackend::init(std::string& error)
       "vkCreateComputePipelines");
 
   VkDescriptorPoolSize sizes[2] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * (B_COUNT - 1)},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, S_COUNT},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, S_COUNT * (B_COUNT - 1)},
   };
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  dpci.maxSets = 2;
+  dpci.maxSets = S_COUNT;
   dpci.poolSizeCount = 2;
   dpci.pPoolSizes = sizes;
   VKCHECK(vk.vkCreateDescriptorPool(m_device, &dpci, nullptr, &m_pool),
@@ -543,9 +556,9 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   const VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
   Buffer bufs[B_COUNT];
-  Buffer params2, readback;
+  Buffer step_params[S_COUNT], readback;
   std::vector<Buffer> staging;
-  staging.reserve(16); /* pairs keep pointers into it: never reallocate */
+  staging.reserve(32); /* pairs keep pointers into it: never reallocate */
   std::vector<VkBufferCopy> copies;
   std::vector<std::pair<Buffer*, Buffer*>> pairs;
   bool ok = true;
@@ -557,13 +570,14 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   const bool have_light = !f.light_prims.empty();
   const bool have_lights = !f.lights.empty();
 
-  GParams p2 = f.params;
-  p2.dims[2] = 1;
-
-  ok = ok && upload(bufs[B_PARAMS], &f.params, sizeof(GParams),
-                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, staging, copies, pairs, error);
-  ok = ok && upload(params2, &p2, sizeof(GParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                 staging, copies, pairs, error);
+  /* bufs[B_PARAMS] stays empty: each step binds its own parameters */
+  GParams step_p[S_COUNT];
+  for (int st = 0; st < S_COUNT; ++st) {
+    step_p[st] = f.params;
+    step_p[st].dims[2] = st;
+    ok = ok && upload(step_params[st], &step_p[st], sizeof(GParams),
+                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, staging, copies, pairs, error);
+  }
   ok = ok && upload(bufs[B_CAM_PRIMS], f.cam_prims.data(),
                  f.cam_prims.size() * sizeof(GPrim), SSBO, staging, copies, pairs, error);
   ok = ok && upload(bufs[B_CAM_NODES], f.cam_nodes.data(),
@@ -581,18 +595,25 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
                  SSBO, staging, copies, pairs, error);
   ok = ok && createBuffer(bufs[B_IMAGE], npix * 4,
                  SSBO | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, error);
-  ok = ok && createBuffer(bufs[B_DEPTH], npix * 4, SSBO, false, error);
+  ok = ok && createBuffer(bufs[B_DEPTH], npix * 4,
+                 SSBO | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, error);
+  ok = ok && createBuffer(bufs[B_DELTA], f.outline_pass ? npix * 12 : 16, SSBO, false,
+                 error);
+  ok = ok && createBuffer(bufs[B_DEPTH2], f.outline_fog ? npix * 4 : 16,
+                 SSBO | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, error);
   ok = ok && createBuffer(bufs[B_EDGING], npix * 4,
                  SSBO | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, error);
   ok = ok && createBuffer(readback, npix * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, error);
 
-  VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSet sets[S_COUNT] = {};
   if (ok) {
     vk.vkResetDescriptorPool(m_device, m_pool, 0);
-    VkDescriptorSetLayout layouts[2] = {m_dsl, m_dsl};
+    VkDescriptorSetLayout layouts[S_COUNT];
+    for (int st = 0; st < S_COUNT; ++st)
+      layouts[st] = m_dsl;
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = m_pool;
-    dsai.descriptorSetCount = 2;
+    dsai.descriptorSetCount = S_COUNT;
     dsai.pSetLayouts = layouts;
     VkResult r = vk.vkAllocateDescriptorSets(m_device, &dsai, sets);
     if (r != VK_SUCCESS) {
@@ -602,11 +623,11 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   }
 
   if (ok) {
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < S_COUNT; ++s) {
       VkDescriptorBufferInfo infos[B_COUNT];
       VkWriteDescriptorSet writes[B_COUNT];
       for (int i = 0; i < B_COUNT; ++i) {
-        const Buffer& b = (i == B_PARAMS && s == 1) ? params2 : bufs[i];
+        const Buffer& b = (i == B_PARAMS) ? step_params[s] : bufs[i];
         infos[i] = {b.buffer, 0, VK_WHOLE_SIZE};
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         writes[i].dstSet = sets[s];
@@ -654,10 +675,19 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
       const uint32_t gx = (uint32_t) ((f.width + 7) / 8);
       const uint32_t gy = (uint32_t) ((f.height + 7) / 8);
 
+      auto dispatch = [&](int step) {
+        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+            &sets[step], 0, nullptr);
+        vk.vkCmdDispatch(cmd, gx, gy, 1);
+      };
+      auto compute_barrier = [&]() {
+        barrier(VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      };
+
       vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
-      vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-          &sets[0], 0, nullptr);
-      vk.vkCmdDispatch(cmd, gx, gy, 1);
+      dispatch(S_TRACE);
 
       if (f.edge_pass) {
         /* pass 2 reads a frozen copy of the pass 1 image */
@@ -669,9 +699,29 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-            &sets[1], 0, nullptr);
-        vk.vkCmdDispatch(cmd, gx, gy, 1);
+        dispatch(S_EDGE);
+      }
+
+      if (f.outline_pass) {
+        /* ray_trace_mode: gradients, optional depth fill, then outlines */
+        compute_barrier();
+        dispatch(S_OUTLINE_DELTA);
+        if (f.outline_fog) {
+          const VkBufferCopy dc{0, 0, (VkDeviceSize) (npix * 4)};
+          for (int pass = 0; pass < 3; ++pass) {
+            compute_barrier();
+            dispatch(S_OUTLINE_FILL);
+            barrier(VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            vk.vkCmdCopyBuffer(cmd, bufs[B_DEPTH2].buffer, bufs[B_DEPTH].buffer, 1, &dc);
+            barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+          }
+        }
+        compute_barrier();
+        dispatch(S_OUTLINE_DRAW);
       }
 
       barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -701,7 +751,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
 
   for (auto& b : bufs)
     destroyBuffer(b);
-  destroyBuffer(params2);
+  for (int st = 0; st < S_COUNT; ++st)
+    destroyBuffer(step_params[st]);
   destroyBuffer(readback);
   for (auto& s : staging)
     destroyBuffer(s);

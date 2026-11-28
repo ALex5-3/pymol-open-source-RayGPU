@@ -25,7 +25,7 @@
 
 #ifndef _PYMOL_RAY_GPU
 
-bool RayGPURender(CRay* I, const RayGPURenderArgs&)
+bool RayGPURender(CRay* I, RayGPURenderArgs&)
 {
   static bool warned = false;
   if (!warned) {
@@ -270,6 +270,7 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
       bx.hi[k] = -FLT_MAX;
     }
     g.d[1] = (uint32_t) a;
+    memcpy(&g.d[3], &prm->trans, sizeof(float)); /* asfloat(d.w) = trans */
 
     switch (prm->type) {
     case cPrimSphere: {
@@ -346,13 +347,14 @@ static void PackShades(CRay* I, std::vector<GShade>& shades)
     set4(s.c2, prm->c2, 0.0F);
     set4(s.c3, prm->c3, 0.0F);
     if (prm->type == cPrimTriangle) {
+      /* per vertex transparency goes in the w of the vertex normals */
       const int vert = prm->vert;
       const float* v = B->Vertex + 3 * vert;
       const float* nrm = B->Normal + 3 * B->Vert2Normal[vert];
       set4(s.nf, nrm, 0.0F);
-      set4(s.n0, nrm + 3, 0.0F);
-      set4(s.n1, nrm + 6, 0.0F);
-      set4(s.n2, nrm + 9, 0.0F);
+      set4(s.n0, nrm + 3, prm->tr[0]);
+      set4(s.n1, nrm + 6, prm->tr[1]);
+      set4(s.n2, nrm + 9, prm->tr[2]);
       set4(s.v1, v + 3, 0.0F);
       set4(s.v2, v + 6, 0.0F);
     }
@@ -372,11 +374,9 @@ static void BuildTree(const std::vector<GPrim>& in, const std::vector<AABB>& box
 /* ---------------------------------------------------------------------- */
 /* Feature check: everything the kernel does not reproduce goes to the CPU. */
 
-static const char* Unsupported(CRay* I, const RayGPURenderArgs& args)
+static const char* Unsupported(CRay* I, RayGPURenderArgs& args)
 {
   PyMOLGlobals* G = I->G;
-  if (args.ray_trace_mode)
-    return "ray_trace_mode outlines";
   if (I->BigEndian)
     return "big endian host";
   if (I->bkgrd_data || args.bkrd_is_gradient)
@@ -415,17 +415,14 @@ static const char* Unsupported(CRay* I, const RayGPURenderArgs& args)
     default:
       return "unknown primitive";
     }
-    if (prm->trans != 0.0F)
-      return "transparency";
-    if (prm->type == cPrimTriangle &&
-        (prm->tr[0] != 0.0F || prm->tr[1] != 0.0F || prm->tr[2] != 0.0F))
-      return "transparency";
     if (prm->wobble)
       return "ray_texture";
     if (prm->ramped)
       return "color ramps";
+    /* the tracer reads c2 only for cylinders, sausages and triangles and c3
+     * only for triangles (spheres can leave them uninitialized) */
     if (prm->c1[0] <= (float) cColorExtCutoff ||
-        prm->c2[0] <= (float) cColorExtCutoff ||
+        (prm->type != cPrimSphere && prm->c2[0] <= (float) cColorExtCutoff) ||
         (prm->type == cPrimTriangle && prm->c3[0] <= (float) cColorExtCutoff))
       return "color ramps";
   }
@@ -435,7 +432,7 @@ static const char* Unsupported(CRay* I, const RayGPURenderArgs& args)
 /* ---------------------------------------------------------------------- */
 /* Kernel parameters: mirrors the setup at the top of RayTraceThread. */
 
-static void FillParams(CRay* I, const RayGPURenderArgs& args, GParams& P)
+static void FillParams(CRay* I, RayGPURenderArgs& args, GParams& P)
 {
   PyMOLGlobals* G = I->G;
   memset(&P, 0, sizeof(P));
@@ -647,6 +644,51 @@ static void FillParams(CRay* I, const RayGPURenderArgs& args, GParams& P)
   set4(P.bkrd, args.bkrd_top, 0.0F);
   P.edge[0] = 0.35356F * invWdthRange;
   P.edge[1] = 0.35356F * invHgtRange;
+  P.edge[2] = SettingGetGlobal_f(G, cSetting_ray_trace_persist_cutoff);
+
+  /* ray_trace_mode outlines, as at the end of RayRender */
+  if (args.ray_trace_mode) {
+    float gain = I->PixelRadius /
+                 (SettingGetGlobal_f(G, cSetting_ray_trace_gain) * I->Magnified);
+    gain /= args.mag; /* antialias, at least 2 with outlines */
+    P.post0[0] = SettingGetGlobal_f(G, cSetting_ray_trace_slope_factor) * gain;
+    P.post0[1] = SettingGetGlobal_f(G, cSetting_ray_trace_depth_factor) * gain;
+    const float disco_f = SettingGetGlobal_f(G, cSetting_ray_trace_disco_factor);
+    P.post0[2] = disco_f * gain;
+    /* RayRender derives the 0.625, 0.5 and 0.45 thresholds before applying
+     * the gain, so those stay unscaled */
+    P.edge[3] = disco_f;
+    P.post0[3] = std::min(fog, 1.0F);
+    P.post1[0] = args.ray_trace_mode;
+    P.post1[1] = (int32_t) args.trace_word;
+    P.post1[2] = fog_flag;
+  }
+
+  /* transparency, as in RayTraceThread */
+  {
+    const int trans_mode = SettingGetGlobal_i(G, cSetting_transparency_mode);
+    int backface_cull = SettingGetGlobal_i(G, cSetting_backface_cull);
+    if (two_sided || trans_mode == 1)
+      backface_cull = 0; /* interior colors and CheckInterior are on the CPU */
+    const float trans_cont = SettingGetGlobal_f(G, cSetting_ray_transparency_contrast);
+    const bool trans_cont_flag = trans_cont > 1.0F;
+    const float trans_spec_cut =
+        SettingGetGlobal_f(G, cSetting_ray_transparency_spec_cut);
+
+    P.flags4[0] = SettingGetGlobal_i(G, cSetting_ray_max_passes);
+    P.flags4[1] = SettingGetGlobal_i(G, cSetting_ray_transparency_shadows) ? 1 : 0;
+    /* layers combine unless backface_cull or transparency_mode 2 */
+    P.flags4[2] = (!backface_cull && trans_mode != 2) ? 1 : 0;
+    P.flags4[3] = trans_cont_flag ? 1 : 0;
+    P.trans0[0] = trans_cont;
+    P.trans0[1] = trans_cont_flag ? 1.0F / trans_cont : 1.0F;
+    P.trans0[2] = SettingGetGlobal_f(G, cSetting_ray_transparency_specular);
+    P.trans0[3] = trans_spec_cut;
+    P.trans1[0] = (trans_spec_cut < 1.0F) ? 1.0F / (1.0F - trans_spec_cut) : 0.0F;
+    P.trans1[1] = SettingGetGlobal_f(G, cSetting_ray_transparency_oblique);
+    P.trans1[2] = SettingGetGlobal_f(G, cSetting_ray_transparency_oblique_power);
+    P.trans1[3] = SettingGetGlobal_f(G, cSetting_ray_trace_trans_cutoff);
+  }
 }
 
 } // namespace raygpu
@@ -658,7 +700,7 @@ std::string RayGPUDeviceName()
   return s_device_name;
 }
 
-bool RayGPURender(CRay* I, const RayGPURenderArgs& args)
+bool RayGPURender(CRay* I, RayGPURenderArgs& args)
 {
   using namespace raygpu;
   PyMOLGlobals* G = I->G;
@@ -694,6 +736,8 @@ bool RayGPURender(CRay* I, const RayGPURenderArgs& args)
   FillParams(I, args, frame.params);
   frame.edge_pass = args.oversample_cutoff > 0;
   frame.image = args.image;
+  frame.outline_pass = args.ray_trace_mode != 0;
+  frame.outline_fog = frame.outline_pass && frame.params.post1[2] != 0;
   frame.width = args.width;
   frame.height = args.height;
 
@@ -739,6 +783,7 @@ bool RayGPURender(CRay* I, const RayGPURenderArgs& args)
     return false;
   }
 
+  args.outline_done = frame.outline_pass;
   const double t2 = UtilGetSeconds(G);
   PRINTFB(G, FB_Ray, FB_Blather)
     " Ray: GPU (%s): %d primitives, BVH %d + %d nodes, setup %4.3f sec, trace %4.3f sec.\n",

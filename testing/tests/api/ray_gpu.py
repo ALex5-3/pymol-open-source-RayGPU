@@ -84,13 +84,54 @@ class TestRayGpu(testing.PyMOLTestCase):
         cmd.set('spec_count', 2)
         self._compare()
 
-    def testFallbackOutline(self):
-        # ray_trace_mode outlines are not on the GPU yet: images identical
+    def testOutline(self):
         self._scene('sticks')
         cmd.set('ray_trace_mode', 1)
-        self._compare(count=0)
+        self._compare()
 
-    def testFallbackTransparency(self):
+    def testOutlineModes(self):
         self._scene('surface')
+        for mode in (2, 3):
+            cmd.set('ray_trace_mode', mode)
+            self._compare()
+
+    def testOutlineRepeatable(self):
+        # the CPU outline pass used to read an uninitialized buffer when
+        # filling depth for fog, so two CPU renders could differ
+        self._scene('sticks')
+        cmd.set('ray_trace_mode', 1)
+        cmd.set('ray_gpu', 0)
+        a = self.get_imagearray(width=W, height=H, ray=1)
+        b = self.get_imagearray(width=W, height=H, ray=1)
+        self.assertImageEqual(a, b, count=0)
+
+    def testTransparentSurface(self):
+        cmd.load(self.datafile('1oky-frag.pdb'))
+        cmd.show_as('cartoon')
+        cmd.show('surface')
         cmd.set('transparency', 0.5)
+        cmd.orient()
+        cmd.set('orthoscopic', 1)
+        self._compare()
+
+    def testTransparentSticksPerspective(self):
+        self._scene('sticks')
+        cmd.show('spheres')
+        cmd.set('stick_transparency', 0.5)
+        cmd.set('sphere_transparency', 0.3)
+        cmd.set('orthoscopic', 0)
+        self._compare()
+
+    def testTransparencyModes(self):
+        self._scene('surface')
+        cmd.set('transparency', 0.4)
+        for mode in (1, 3):
+            cmd.set('transparency_mode', mode)
+            self._compare()
+
+    def testFallbackInteriorColor(self):
+        # ray_interior_color is not on the GPU yet: falls back, images identical
+        self._scene('surface')
+        cmd.set('ray_interior_color', 'red')
+        cmd.clip('slab', 4)
         self._compare(count=0)
