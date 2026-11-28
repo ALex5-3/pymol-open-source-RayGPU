@@ -5535,6 +5535,7 @@ void RayRender(CRay * I, unsigned int *image, double timing,
   size_t width = I->Width;
   size_t height = I->Height;
   int ray_trace_mode;
+  bool gpu_outline_done = false; /* ray_gpu ran the outline pass too */
   const float _0 = 0.0F, _p499 = 0.499F;
   int volume;
   const char * bg_image_filename;
@@ -5879,7 +5880,9 @@ void RayRender(CRay * I, unsigned int *image, double timing,
       gpu_args.ray_trace_mode = ray_trace_mode;
       gpu_args.n_light = n_light;
       gpu_args.fov = fov;
+      gpu_args.trace_word = trace_word;
       gpu_rendered = RayGPURender(I, gpu_args);
+      gpu_outline_done = gpu_rendered && gpu_args.outline_done;
     }
 
     if(!gpu_rendered) {
@@ -6153,7 +6156,7 @@ void RayRender(CRay * I, unsigned int *image, double timing,
     } /* end of CPU tracing (!gpu_rendered) */
   }
 
-  if(ok && depth && ray_trace_mode) {
+  if(ok && depth && ray_trace_mode && !gpu_outline_done) {
     float *delta = pymol::malloc<float>(3 * width * height);
     int x, y;
     ErrChkPtr(I->G, delta);
@@ -6239,7 +6242,9 @@ void RayRender(CRay * I, unsigned int *image, double timing,
         }
 
         if(fogFlag) {           /* make sure we have depth values at every potentially drawn pixel */
-          float *tmp = pymol::malloc<float>(width * height);
+          /* zeroed: holes that no pass fills must read as empty, not as
+             whatever the allocation held (made outline + fog renders vary) */
+          float *tmp = pymol::calloc<float>(width * height);
           float dep;
           float *p, *q;
           int cnt;
