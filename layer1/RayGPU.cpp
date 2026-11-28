@@ -118,6 +118,8 @@ void ChunkRun(uint32_t begin, uint32_t end, unsigned chunks, F fn)
 
 /* Build the subtree of `root`. Children with more than `share_above`
  * primitives go to `share` (when set), the rest are built here. */
+bool BVHChunked();
+
 void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
     std::atomic<uint32_t>& next_node, BVHTask root, uint32_t share_above,
     const std::function<void(const BVHTask&)>& share)
@@ -140,7 +142,7 @@ void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
     /* big ranges (top of the tree) compute bounds and bins in chunks on
      * helper threads; min, max and counts do not depend on the order, so
      * the split is the same */
-    const unsigned chunks = (t.end - t.begin >= kChunkedRange && in.threads > 1)
+    const unsigned chunks = (t.end - t.begin >= kChunkedRange && in.threads > 1 && BVHChunked())
                                 ? std::min<unsigned>(in.threads, 16) : 1;
     float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
@@ -320,6 +322,14 @@ void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
         stack.push_back(k);
     }
   }
+}
+
+/* PYMOL_RAY_GPU_BVH_CHUNKS=0 turns off the chunked bounds and bins of big
+ * ranges (for timing comparisons) */
+bool BVHChunked()
+{
+  const char* env = getenv("PYMOL_RAY_GPU_BVH_CHUNKS");
+  return !(env && env[0] == '0');
 }
 
 unsigned BVHThreads()
