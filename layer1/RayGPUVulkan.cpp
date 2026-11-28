@@ -548,6 +548,20 @@ bool VulkanBackend::createPipeline(std::string& error)
   VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   smci.codeSize = RayGPUKernelSpvWords * 4;
   smci.pCode = RayGPUKernelSpv;
+  std::vector<uint32_t> dev_spv; /* DEVTEST */
+  if (const char* path = getenv("PYMOL_RAY_GPU_SPV")) {
+    if (FILE* fp = fopen(path, "rb")) {
+      fseek(fp, 0, SEEK_END);
+      long n = ftell(fp);
+      fseek(fp, 0, SEEK_SET);
+      dev_spv.resize(n / 4);
+      if (fread(dev_spv.data(), 4, dev_spv.size(), fp) == dev_spv.size()) {
+        smci.codeSize = dev_spv.size() * 4;
+        smci.pCode = dev_spv.data();
+      }
+      fclose(fp);
+    }
+  }
   VKCHECK(vk.vkCreateShaderModule(m_device, &smci, nullptr, &m_shader),
       "vkCreateShaderModule");
 
