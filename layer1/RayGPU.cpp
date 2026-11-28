@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #ifndef _PYMOL_RAY_GPU
@@ -771,6 +772,14 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   frame.outline_fog = frame.outline_pass && frame.params.post1[2] != 0;
   frame.width = args.width;
   frame.height = args.height;
+  /* PYMOL_RAY_GPU_ANTI=0 leaves the antialias downsample to the CPU (for
+   * comparing the two) */
+  const char* anti_env = getenv("PYMOL_RAY_GPU_ANTI");
+  if (args.anti_image && args.mag >= 2 && args.mag <= 4 &&
+      !(anti_env && anti_env[0] == '0')) {
+    frame.anti_mag = args.mag;
+    frame.anti_image = args.anti_image;
+  }
 
   {
     std::vector<GPrim> prims, sorted;
@@ -815,6 +824,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   args.outline_done = frame.outline_pass;
+  args.anti_done = frame.anti_mag != 0;
   const double t2 = UtilGetSeconds(G);
   PRINTFB(G, FB_Ray, FB_Blather)
     " Ray: GPU (%s): %d primitives, BVH %d + %d nodes, setup %4.3f sec, trace %4.3f sec\n"

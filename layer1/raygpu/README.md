@@ -11,8 +11,9 @@ transforms (`RayExpandPrimitives`, `RayTransformFirst`, `RayTransformBasis`).
 At that point, when `ray_gpu` is on, it calls `RayGPURender`
 (layer1/RayGPU.cpp). If that returns true the voxel maps, `RayTraceThread`
 and the edge oversampling pass are skipped, and with `ray_trace_mode` so is
-the CPU outline pass. The antialias downsample (`RayAntiThread`) still runs
-on the CPU, on the supersampled GPU image.
+the CPU outline pass. With `antialias` 2 to 4 the antialias downsample
+(`RayAntiThread`) runs on the GPU as well, so only the final sized image is
+read back.
 
 `RayGPURender`:
 
@@ -30,6 +31,11 @@ on the CPU, on the supersampled GPU image.
    the outline pass of `RayRender`: depth gradients, the depth fill used for
    fog (three times), and the edge test that draws outlines (mode 1), edges
    only (mode 2) or quantized colors with edges (mode 3).
+   With `antialias` above 1 a last step (dims.z 5) folds the supersampled
+   image down to the final size with the same weights and integer math as
+   `RayAntiThread`, so its output is bit identical to the CPU fold of the
+   same trace. `PYMOL_RAY_GPU_ANTI=0` leaves that fold to the CPU, for
+   comparing the two.
 
 The tracing passes (pass 1 and the edge pass) run in bands of rows, one GPU
 submission each, so no single call runs long enough for a driver watchdog to
