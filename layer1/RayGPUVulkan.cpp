@@ -128,6 +128,7 @@ enum Binding {
   B_DELTA,  /* outline pass: depth gradients */
   B_DEPTH2, /* outline pass: depth fill target */
   B_GLYPHS, /* label glyph texels */
+  B_ANTI,   /* antialias step output (final image size) */
   B_COUNT
 };
 
@@ -139,6 +140,7 @@ enum Step {
   S_OUTLINE_DELTA,
   S_OUTLINE_FILL,
   S_OUTLINE_DRAW,
+  S_ANTI,
   S_COUNT
 };
 
@@ -919,7 +921,15 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
                  SSBO | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, error);
   ok = ok && createBuffer(bufs[B_EDGING], npix * 4,
                  SSBO | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, error);
-  ok = ok && createBuffer(readback, npix * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, error);
+  /* with the antialias step only the final, downsampled image comes back */
+  const int anti_mag = f.anti_mag;
+  const uint32_t anti_w = anti_mag ? (uint32_t) (f.width / anti_mag - 2) : 0;
+  const uint32_t anti_h = anti_mag ? (uint32_t) (f.height / anti_mag - 2) : 0;
+  const size_t out_pix = anti_mag ? (size_t) anti_w * anti_h : npix;
+  ok = ok && createBuffer(bufs[B_ANTI], anti_mag ? out_pix * 4 : 16,
+                 SSBO | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, error);
+  ok = ok && createBuffer(readback, out_pix * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
+                 error);
 
   VkDescriptorSet sets[S_COUNT] = {};
   if (ok) {
@@ -1117,22 +1127,34 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
       compute_barrier();
       dispatch(S_OUTLINE_DRAW);
     }
+    if (anti_mag) {
+      /* antialias: one thread per final pixel, mag in the push constant */
+      compute_barrier();
+      const int32_t origin[4] = {0, 0, anti_mag, 0};
+      vk.vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+          sizeof(origin), origin);
+      vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+          &sets[S_ANTI], 0, nullptr);
+      vk.vkCmdDispatch(cmd, (anti_w + 7) / 8, (anti_h + 7) / 8, 1);
+    }
     barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkBufferCopy c{0, 0, (VkDeviceSize) (npix * 4)};
-    vk.vkCmdCopyBuffer(cmd, bufs[B_IMAGE].buffer, readback.buffer, 1, &c);
+    VkBufferCopy c{0, 0, (VkDeviceSize) (out_pix * 4)};
+    vk.vkCmdCopyBuffer(cmd, bufs[anti_mag ? B_ANTI : B_IMAGE].buffer, readback.buffer, 1,
+        &c);
     barrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
   });
 
   if (ok)
-    memcpy(f.image, readback.mapped, npix * 4);
+    memcpy(anti_mag ? f.anti_image : f.image, readback.mapped, out_pix * 4);
 
   {
     char buf[160];
     snprintf(buf, sizeof(buf),
-        "%d trace band(s), %d edge band(s), %d submissions, longest %4.3f sec",
-        trace_bands, edge_bands, n_submits, longest);
+        "%d trace band(s), %d edge band(s), %d submissions, longest %4.3f sec%s",
+        trace_bands, edge_bands, n_submits, longest,
+        anti_mag ? ", antialias on the GPU" : "");
     m_stats = buf;
   }
 

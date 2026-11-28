@@ -5536,6 +5536,7 @@ void RayRender(CRay * I, unsigned int *image, double timing,
   size_t height = I->Height;
   int ray_trace_mode;
   bool gpu_outline_done = false; /* ray_gpu ran the outline pass too */
+  bool gpu_anti_done = false;    /* ray_gpu ran the antialias downsample too */
   const float _0 = 0.0F, _p499 = 0.499F;
   int volume;
   const char * bg_image_filename;
@@ -5881,8 +5882,11 @@ void RayRender(CRay * I, unsigned int *image, double timing,
       gpu_args.n_light = n_light;
       gpu_args.fov = fov;
       gpu_args.trace_word = trace_word;
+      if(antialias > 1)
+        gpu_args.anti_image = image_copy;
       gpu_rendered = RayGPURender(I, gpu_args);
       gpu_outline_done = gpu_rendered && gpu_args.outline_done;
+      gpu_anti_done = gpu_rendered && gpu_args.anti_done;
     }
 
     if(!gpu_rendered) {
@@ -6520,7 +6524,11 @@ void RayRender(CRay * I, unsigned int *image, double timing,
     FreeP(delta);
   }
 
-  if(ok && antialias > 1) {
+  if(ok && antialias > 1 && gpu_anti_done) {
+    /* the GPU already folded the image down into image_copy */
+    FreeP(image);
+    image = image_copy;
+  } else if(ok && antialias > 1) {
     /* now spawn threads as needed */
     CRayAntiThreadInfo *rt = pymol::calloc<CRayAntiThreadInfo>(n_thread);
 

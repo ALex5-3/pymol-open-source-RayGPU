@@ -131,12 +131,13 @@ struct Params {
 // bands of rows, one submission each, so no single GPU call runs long enough
 // to trip a driver watchdog (Windows TDR).
 struct TileOffset {
-  int4 origin;      // x0, y0, unused, unused
+  int4 origin;      // x0, y0, antialias step: mag, unused
 };
 [[vk::push_constant]] ConstantBuffer<TileOffset> tile;
 [[vk::binding(11, 0)]] RWStructuredBuffer<float> depthTmp;   // outline pass
 // Label glyph pixmaps, one RGBA texel per word (r in the low byte).
 [[vk::binding(12, 0)]] StructuredBuffer<uint> glyphs;
+[[vk::binding(13, 0)]] RWStructuredBuffer<uint>  antiImage;  // antialias output
 
 // ---------------------------------------------------------------------------
 // Small helpers that copy PyMOL's semantics
@@ -1872,6 +1873,79 @@ void outline_draw(int x, int y, int width, int height)
   }
 }
 
+// ---------------------------------------------------------------------------
+// step 5: antialias (RayAntiThread). Folds the supersampled image (mag 2 to
+// 4, with a one pixel border of the final image around it) down to the final
+// size. Each output pixel reads a (mag + 2) square window that starts at
+// (x * mag, y * mag), weighted like the CPU kernel: color averaged by
+// weight * alpha, a plain weighted average when the window is fully
+// transparent (for mag 4 without the window's last pixel, like the CPU), alpha = weighted sum >> shift. Integer math, so the result is
+// bit identical to the CPU.
+
+static const uint ANTI_W2[16] = {
+  1,  1,  1, 1,
+  1, 13, 13, 1,
+  1, 13, 13, 1,
+  1,  1,  1, 1 };
+static const uint ANTI_W3[25] = {
+  1, 1, 1, 1, 1,
+  1, 5, 5, 5, 1,
+  1, 5, 8, 5, 1,
+  1, 5, 5, 5, 1,
+  1, 1, 1, 1, 1 };
+static const uint ANTI_W4[36] = {
+  1, 1, 1, 1, 1, 1,
+  1, 5, 7, 7, 5, 1,
+  1, 7, 8, 8, 7, 1,
+  1, 7, 8, 8, 7, 1,
+  1, 5, 7, 7, 5, 1,
+  1, 1, 1, 1, 1, 1 };
+
+uint anti_weight(int mag, int i)
+{
+  if (mag == 2)
+    return ANTI_W2[i];
+  if (mag == 3)
+    return ANTI_W3[i];
+  return ANTI_W4[i];
+}
+
+void antialias(int x, int y, int mag)
+{
+  int src_w = P.dims.x;
+  int out_w = src_w / mag - 2;
+  int out_h = P.dims.y / mag - 2;
+  if (x >= out_w || y >= out_h)
+    return;
+
+  int n = mag + 2;
+  uint shift = (mag == 4) ? 7u : 6u;
+  uint4 wa = uint4(0u, 0u, 0u, 0u);   // sum of c * a * w, and of a * w
+  uint3 wc = uint3(0u, 0u, 0u);       // sum of c * w
+  int base = (y * mag) * src_w + x * mag;
+  for (int j = 0; j < n; j++) {
+    for (int i = 0; i < n; i++) {
+      uint p = image[base + j * src_w + i];
+      uint w = anti_weight(mag, j * n + i);
+      uint3 c = uint3(p & 0xFFu, (p >> 8) & 0xFFu, (p >> 16) & 0xFFu);
+      uint a = (p >> 24) * w;
+      wa += uint4(c * a, a);
+      // RayAntiThread's plain average for mag 4 leaves out the last pixel
+      // of the window (35 of 36 terms); kept so the output stays identical
+      if (!(mag == 4 && j == 5 && i == 5))
+        wc += c * w;
+    }
+  }
+  uint3 o;
+  if (wa.w != 0u)
+    o = wa.xyz / wa.w;
+  else
+    o = wc >> shift;
+  o &= 0xFFu;
+  uint alpha = (wa.w >> shift) & 0xFFu;
+  antiImage[y * out_w + x] = (alpha << 24) | (o.z << 16) | (o.y << 8) | o.x;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
@@ -1879,6 +1953,10 @@ void main(uint3 tid : SV_DispatchThreadID)
   int height = P.dims.y;
   int x = int(tid.x) + tile.origin.x;
   int y = int(tid.y) + tile.origin.y;
+  if (P.dims.z == 5) {
+    antialias(x, y, tile.origin.z);
+    return;
+  }
   if (x >= width || y >= height)
     return;
 
