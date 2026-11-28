@@ -98,6 +98,8 @@ struct VkApi {
   VKFN(vkCmdPushConstants);
   VKFN(vkCmdPipelineBarrier);
   VKFN(vkCmdCopyBuffer);
+  VKFN(vkCmdFillBuffer);
+  VKFN(vkCmdDispatchIndirect);
   VKFN(vkCreateFence);
   VKFN(vkDestroyFence);
   VKFN(vkResetFences);
@@ -129,6 +131,8 @@ enum Binding {
   B_DEPTH2, /* outline pass: depth fill target */
   B_GLYPHS, /* label glyph texels */
   B_ANTI,   /* antialias step output (final image size) */
+  B_EDGE_LIST,    /* edge pass: count, indirect sizes, edge pixel indices */
+  B_EDGE_SAMPLES, /* edge pass: 4 sample words per edge pixel */
   B_COUNT
 };
 
@@ -141,6 +145,10 @@ enum Step {
   S_OUTLINE_FILL,
   S_OUTLINE_DRAW,
   S_ANTI,
+  S_EDGE_FIND,   /* edge pass with a work list: find edge pixels, */
+  S_EDGE_ARGS,   /* size the next two dispatches, */
+  S_EDGE_SAMPLE, /* one oversampling ray per thread, */
+  S_EDGE_MERGE,  /* average them into the image */
   S_COUNT
 };
 
@@ -452,6 +460,8 @@ bool VulkanBackend::init(std::string& error)
   LOADD(vkCmdPushConstants);
   LOADD(vkCmdPipelineBarrier);
   LOADD(vkCmdCopyBuffer);
+  LOADD(vkCmdFillBuffer);
+  LOADD(vkCmdDispatchIndirect);
   LOADD(vkCreateFence);
   LOADD(vkDestroyFence);
   LOADD(vkResetFences);
@@ -939,6 +949,18 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
                  SSBO | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, error);
   ok = ok && createBuffer(readback, out_pix * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
                  error);
+  /* Edge pass work list (PYMOL_RAY_GPU_EDGE_LIST=0: the older pass that
+   * traces in place, one thread per pixel). Each band first lists its edge
+   * pixels, then traces their samples one per thread, so the GPU is not
+   * left mostly idle by the few pixels that are edges. */
+  const char* el_env = getenv("PYMOL_RAY_GPU_EDGE_LIST");
+  const bool edge_list = f.edge_pass && !(el_env && el_env[0] == '0');
+  const uint32_t list_cap = edge_list ? (uint32_t) std::min<size_t>(npix, 1u << 22) : 1;
+  ok = ok && createBuffer(bufs[B_EDGE_LIST], 4 * (8 + (VkDeviceSize) list_cap),
+                 SSBO | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, error);
+  ok = ok && createBuffer(bufs[B_EDGE_SAMPLES], 16 * (VkDeviceSize) list_cap, SSBO, false,
+                 error);
 
   p_alloc = ms_since(tp);
   tp = pclock::now();
@@ -1070,18 +1092,52 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     return ok;
   };
 
+  /* edge pass of rows [y0, y0 + rows) through the work list */
+  auto edge_list_band = [&](uint32_t y0, uint32_t rows) {
+    vk.vkCmdFillBuffer(cmd, bufs[B_EDGE_LIST].buffer, 0, 32, 0);
+    barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    dispatch_rows(S_EDGE_FIND, y0, rows);
+    compute_barrier();
+    const int32_t origin[4] = {0, 0, 0, 0};
+    vk.vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+        sizeof(origin), origin);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[S_EDGE_ARGS], 0, nullptr);
+    vk.vkCmdDispatch(cmd, 1, 1, 1);
+    barrier(VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[S_EDGE_SAMPLE], 0, nullptr);
+    vk.vkCmdDispatchIndirect(cmd, bufs[B_EDGE_LIST].buffer, 4);
+    compute_barrier();
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[S_EDGE_MERGE], 0, nullptr);
+    vk.vkCmdDispatchIndirect(cmd, bufs[B_EDGE_LIST].buffer, 16);
+  };
+
   /* Run a tracing step over the whole image in adaptive bands. */
   double longest = 0.0;
   auto run_bands = [&](int step) -> int {
+    const bool listed = step == S_EDGE && edge_list;
+    /* a band of the listed edge pass must fit the work list */
+    const uint32_t max_rows = listed ? std::max(8u, (list_cap / std::max(width, 1u)) & ~7u)
+                                     : UINT32_MAX;
     uint32_t rows = fixed_rows;
     if (!rows)
       rows = std::max(8u, kFirstBandPixels / std::max(width, 1u));
     int bands = 0;
     for (uint32_t y0 = 0; ok && y0 < height;) {
-      rows = std::max(8u, (rows + 7) & ~7u);
+      rows = std::min(max_rows, std::max(8u, (rows + 7) & ~7u));
       const uint32_t n = std::min(rows, height - y0);
       const auto t0 = std::chrono::steady_clock::now();
-      submit([&]() { dispatch_rows(step, y0, n); });
+      if (listed)
+        submit([&]() { edge_list_band(y0, n); });
+      else
+        submit([&]() { dispatch_rows(step, y0, n); });
       const double dt = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - t0).count();
       longest = std::max(longest, dt);
@@ -1175,8 +1231,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   {
     char buf[160];
     snprintf(buf, sizeof(buf),
-        "%d trace band(s), %d edge band(s), %d submissions, longest %4.3f sec%s",
-        trace_bands, edge_bands, n_submits, longest,
+        "%d trace band(s), %d edge band(s)%s, %d submissions, longest %4.3f sec%s",
+        trace_bands, edge_bands, edge_list ? " (work list)" : "", n_submits, longest,
         anti_mag ? ", antialias on the GPU" : "");
     m_stats = buf;
   }
