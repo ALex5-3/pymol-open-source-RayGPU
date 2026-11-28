@@ -153,6 +153,8 @@ public:
   virtual const std::string& deviceName() const = 0;
   /* Runs the kernel. On failure returns false and fills `error`. */
   virtual bool render(const Frame& frame, std::string& error) = 0;
+  /* One line about the last render (bands, submissions), for blather. */
+  virtual std::string lastStats() const { return std::string(); }
 };
 
 /* Vulkan compute backend (also macOS through MoltenVK). nullptr if absent. */

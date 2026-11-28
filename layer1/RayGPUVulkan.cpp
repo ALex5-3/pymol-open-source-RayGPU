@@ -14,7 +14,11 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -82,6 +86,7 @@ struct VkApi {
   VKFN(vkCmdBindPipeline);
   VKFN(vkCmdBindDescriptorSets);
   VKFN(vkCmdDispatch);
+  VKFN(vkCmdPushConstants);
   VKFN(vkCmdPipelineBarrier);
   VKFN(vkCmdCopyBuffer);
   VKFN(vkCreateFence);
@@ -134,6 +139,7 @@ public:
 
   bool init(std::string& error);
   const std::string& deviceName() const override { return m_name; }
+  std::string lastStats() const override { return m_stats; }
   bool render(const Frame& frame, std::string& error) override;
 
 private:
@@ -162,6 +168,7 @@ private:
   VkDescriptorPool m_pool = VK_NULL_HANDLE;
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
   VkFence m_fence = VK_NULL_HANDLE;
+  std::string m_stats;
   std::string m_name;
 };
 
@@ -367,6 +374,7 @@ bool VulkanBackend::init(std::string& error)
   LOADD(vkCmdBindPipeline);
   LOADD(vkCmdBindDescriptorSets);
   LOADD(vkCmdDispatch);
+  LOADD(vkCmdPushConstants);
   LOADD(vkCmdPipelineBarrier);
   LOADD(vkCmdCopyBuffer);
   LOADD(vkCreateFence);
@@ -404,6 +412,9 @@ bool VulkanBackend::init(std::string& error)
   VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   plci.setLayoutCount = 1;
   plci.pSetLayouts = &m_dsl;
+  VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * sizeof(int32_t)};
+  plci.pushConstantRangeCount = 1;
+  plci.pPushConstantRanges = &pcr;
   VKCHECK(vk.vkCreatePipelineLayout(m_device, &plci, nullptr, &m_layout),
       "vkCreatePipelineLayout");
 
@@ -641,9 +652,24 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     }
   }
 
+  /*
+   * Long passes are split into bands of rows, each its own submission that
+   * the host waits for, so no single GPU call runs long enough to trip a
+   * driver watchdog (Windows resets the GPU after about 2 s, TDR). Band
+   * heights adapt to the measured time per band, aiming at kBandTarget
+   * seconds and growing at most 1.5x per band, so a dense region after an
+   * empty one cannot produce a long band. PYMOL_RAY_GPU_BAND_ROWS forces a
+   * fixed band height (for testing).
+   */
+  const double kBandTarget = 0.1;
+  const uint32_t kFirstBandPixels = 1u << 16;
+  uint32_t fixed_rows = 0;
+  if (const char* env = getenv("PYMOL_RAY_GPU_BAND_ROWS"))
+    fixed_rows = (uint32_t) std::max(0, atoi(env));
+
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
   if (ok) {
     vk.vkResetCommandPool(m_device, m_cmdpool, 0);
-    VkCommandBuffer cmd;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.commandPool = m_cmdpool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -651,102 +677,158 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     if (vk.vkAllocateCommandBuffers(m_device, &cbai, &cmd) != VK_SUCCESS) {
       error = "vkAllocateCommandBuffers failed";
       ok = false;
-    } else {
-      VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-      cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      vk.vkBeginCommandBuffer(cmd, &cbbi);
+    }
+  }
 
-      auto barrier = [&](VkAccessFlags src, VkAccessFlags dst,
-                         VkPipelineStageFlags s1, VkPipelineStageFlags s2) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = src;
-        mb.dstAccessMask = dst;
-        vk.vkCmdPipelineBarrier(cmd, s1, s2, 0, 1, &mb, 0, nullptr, 0, nullptr);
-      };
+  auto barrier = [&](VkAccessFlags src, VkAccessFlags dst,
+                     VkPipelineStageFlags s1, VkPipelineStageFlags s2) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = src;
+    mb.dstAccessMask = dst;
+    vk.vkCmdPipelineBarrier(cmd, s1, s2, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  };
+  auto compute_barrier = [&]() {
+    barrier(VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  };
 
-      for (size_t i = 0; i < pairs.size(); ++i)
-        vk.vkCmdCopyBuffer(cmd, pairs[i].first->buffer, pairs[i].second->buffer, 1,
-            &copies[i]);
-      if (!pairs.empty())
-        barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  const uint32_t width = (uint32_t) f.width;
+  const uint32_t height = (uint32_t) f.height;
+  const uint32_t gx = (width + 7) / 8;
 
-      const uint32_t gx = (uint32_t) ((f.width + 7) / 8);
-      const uint32_t gy = (uint32_t) ((f.height + 7) / 8);
+  /* Dispatch `rows` rows starting at row y0 (rows a multiple of 8, or the
+   * rest of the image). */
+  auto dispatch_rows = [&](int step, uint32_t y0, uint32_t rows) {
+    const int32_t origin[4] = {0, (int32_t) y0, 0, 0};
+    vk.vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+        sizeof(origin), origin);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[step], 0, nullptr);
+    vk.vkCmdDispatch(cmd, gx, (rows + 7) / 8, 1);
+  };
+  auto dispatch = [&](int step) { dispatch_rows(step, 0, height); };
 
-      auto dispatch = [&](int step) {
-        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-            &sets[step], 0, nullptr);
-        vk.vkCmdDispatch(cmd, gx, gy, 1);
-      };
-      auto compute_barrier = [&]() {
-        barrier(VK_ACCESS_SHADER_WRITE_BIT,
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-      };
+  /* Record one command buffer with `record`, submit it and wait. Each one
+   * starts with a barrier against everything submitted before it. */
+  int n_submits = 0;
+  auto submit = [&](const std::function<void()>& record) -> bool {
+    if (!ok)
+      return false;
+    vk.vkResetCommandPool(m_device, m_cmdpool, 0);
+    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk.vkBeginCommandBuffer(cmd, &cbbi);
+    barrier(VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+            VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
+    record();
+    vk.vkEndCommandBuffer(cmd);
 
-      vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
-      dispatch(S_TRACE);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vk.vkResetFences(m_device, 1, &m_fence);
+    VkResult r = vk.vkQueueSubmit(m_queue, 1, &si, m_fence);
+    if (r == VK_SUCCESS)
+      r = vk.vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, UINT64_MAX);
+    ++n_submits;
+    if (r != VK_SUCCESS) {
+      error = "GPU submission failed (VkResult " + std::to_string(r) + ")";
+      ok = false;
+    }
+    return ok;
+  };
 
-      if (f.edge_pass) {
-        /* pass 2 reads a frozen copy of the pass 1 image */
-        barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferCopy c{0, 0, (VkDeviceSize) (npix * 4)};
-        vk.vkCmdCopyBuffer(cmd, bufs[B_IMAGE].buffer, bufs[B_EDGING].buffer, 1, &c);
-        barrier(VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        dispatch(S_EDGE);
-      }
-
-      if (f.outline_pass) {
-        /* ray_trace_mode: gradients, optional depth fill, then outlines */
-        compute_barrier();
-        dispatch(S_OUTLINE_DELTA);
-        if (f.outline_fog) {
-          const VkBufferCopy dc{0, 0, (VkDeviceSize) (npix * 4)};
-          for (int pass = 0; pass < 3; ++pass) {
-            compute_barrier();
-            dispatch(S_OUTLINE_FILL);
-            barrier(VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            vk.vkCmdCopyBuffer(cmd, bufs[B_DEPTH2].buffer, bufs[B_DEPTH].buffer, 1, &dc);
-            barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-          }
-        }
-        compute_barrier();
-        dispatch(S_OUTLINE_DRAW);
-      }
-
-      barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-      VkBufferCopy c{0, 0, (VkDeviceSize) (npix * 4)};
-      vk.vkCmdCopyBuffer(cmd, bufs[B_IMAGE].buffer, readback.buffer, 1, &c);
-      barrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
-
-      vk.vkEndCommandBuffer(cmd);
-
-      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-      si.commandBufferCount = 1;
-      si.pCommandBuffers = &cmd;
-      vk.vkResetFences(m_device, 1, &m_fence);
-      VkResult r = vk.vkQueueSubmit(m_queue, 1, &si, m_fence);
-      if (r == VK_SUCCESS)
-        r = vk.vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, UINT64_MAX);
-      if (r != VK_SUCCESS) {
-        error = "GPU submission failed (VkResult " + std::to_string(r) + ")";
-        ok = false;
-      } else {
-        memcpy(f.image, readback.mapped, npix * 4);
+  /* Run a tracing step over the whole image in adaptive bands. */
+  double longest = 0.0;
+  auto run_bands = [&](int step) -> int {
+    uint32_t rows = fixed_rows;
+    if (!rows)
+      rows = std::max(8u, kFirstBandPixels / std::max(width, 1u));
+    int bands = 0;
+    for (uint32_t y0 = 0; ok && y0 < height;) {
+      rows = std::max(8u, (rows + 7) & ~7u);
+      const uint32_t n = std::min(rows, height - y0);
+      const auto t0 = std::chrono::steady_clock::now();
+      submit([&]() { dispatch_rows(step, y0, n); });
+      const double dt = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - t0).count();
+      longest = std::max(longest, dt);
+      ++bands;
+      y0 += n;
+      if (!fixed_rows && n == rows) {
+        /* rows that would take kBandTarget at the rate just measured */
+        const double want = (dt > 1e-6) ? rows * (kBandTarget / dt) : 1.5 * rows;
+        rows = (uint32_t) std::max(8.0, std::min(want, 1.5 * rows));
       }
     }
+    return bands;
+  };
+
+  /* 1. uploads */
+  submit([&]() {
+    for (size_t i = 0; i < pairs.size(); ++i)
+      vk.vkCmdCopyBuffer(cmd, pairs[i].first->buffer, pairs[i].second->buffer, 1,
+          &copies[i]);
+  });
+
+  /* 2. primary rays, shading and shadows */
+  const int trace_bands = run_bands(S_TRACE);
+
+  /* 3. edge oversampling: reads a frozen copy of the pass 1 image */
+  int edge_bands = 0;
+  if (f.edge_pass) {
+    submit([&]() {
+      VkBufferCopy c{0, 0, (VkDeviceSize) (npix * 4)};
+      vk.vkCmdCopyBuffer(cmd, bufs[B_IMAGE].buffer, bufs[B_EDGING].buffer, 1, &c);
+    });
+    edge_bands = run_bands(S_EDGE);
+  }
+
+  /* 4. outlines (image space, cheap) and read back */
+  submit([&]() {
+    if (f.outline_pass) {
+      /* ray_trace_mode: gradients, optional depth fill, then outlines */
+      dispatch(S_OUTLINE_DELTA);
+      if (f.outline_fog) {
+        const VkBufferCopy dc{0, 0, (VkDeviceSize) (npix * 4)};
+        for (int pass = 0; pass < 3; ++pass) {
+          compute_barrier();
+          dispatch(S_OUTLINE_FILL);
+          barrier(VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+          vk.vkCmdCopyBuffer(cmd, bufs[B_DEPTH2].buffer, bufs[B_DEPTH].buffer, 1, &dc);
+          barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+      }
+      compute_barrier();
+      dispatch(S_OUTLINE_DRAW);
+    }
+    barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferCopy c{0, 0, (VkDeviceSize) (npix * 4)};
+    vk.vkCmdCopyBuffer(cmd, bufs[B_IMAGE].buffer, readback.buffer, 1, &c);
+    barrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+  });
+
+  if (ok)
+    memcpy(f.image, readback.mapped, npix * 4);
+
+  {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+        "%d trace band(s), %d edge band(s), %d submissions, longest %4.3f sec",
+        trace_bands, edge_bands, n_submits, longest);
+    m_stats = buf;
   }
 
   for (auto& b : bufs)

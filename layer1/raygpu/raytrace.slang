@@ -113,6 +113,14 @@ struct Params {
 [[vk::binding(8, 0)]] StructuredBuffer<uint>    edging;
 [[vk::binding(9, 0)]] StructuredBuffer<GLight>  lights;
 [[vk::binding(10, 0)]] RWStructuredBuffer<float> deltaBuf;   // outline pass
+
+// Pixel offset of the current dispatch. The host splits long passes into
+// bands of rows, one submission each, so no single GPU call runs long enough
+// to trip a driver watchdog (Windows TDR).
+struct TileOffset {
+  int4 origin;      // x0, y0, unused, unused
+};
+[[vk::push_constant]] ConstantBuffer<TileOffset> tile;
 [[vk::binding(11, 0)]] RWStructuredBuffer<float> depthTmp;   // outline pass
 
 // ---------------------------------------------------------------------------
@@ -1514,8 +1522,8 @@ void main(uint3 tid : SV_DispatchThreadID)
 {
   int width = P.dims.x;
   int height = P.dims.y;
-  int x = int(tid.x);
-  int y = int(tid.y);
+  int x = int(tid.x) + tile.origin.x;
+  int y = int(tid.y) + tile.origin.y;
   if (x >= width || y >= height)
     return;
 

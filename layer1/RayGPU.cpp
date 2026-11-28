@@ -786,9 +786,11 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   args.outline_done = frame.outline_pass;
   const double t2 = UtilGetSeconds(G);
   PRINTFB(G, FB_Ray, FB_Blather)
-    " Ray: GPU (%s): %d primitives, BVH %d + %d nodes, setup %4.3f sec, trace %4.3f sec.\n",
+    " Ray: GPU (%s): %d primitives, BVH %d + %d nodes, setup %4.3f sec, trace %4.3f sec\n"
+    " Ray: GPU %s.\n",
     s_device_name.c_str(), I->NPrimitive, (int) frame.cam_nodes.size(),
-    (int) frame.light_nodes.size(), t1 - t0, t2 - t1 ENDFB(G);
+    (int) frame.light_nodes.size(), t1 - t0, t2 - t1,
+    backend->lastStats().c_str() ENDFB(G);
   return true;
 }
 
