@@ -56,7 +56,10 @@ jobs:
           git checkout FETCH_HEAD -- testing/raygpu_compare
         }
         New-Item -ItemType Directory -Force kit\testing\tests\api | Out-Null
-        conda pack -n $env:CONDA_ENV_NAME --format no-archive -o kit\env
+        # conda-pack installs a separate command, not a conda subcommand
+        conda-pack -n $env:CONDA_ENV_NAME --format no-archive -o kit\env
+        if ($LASTEXITCODE -ne 0) { throw "conda-pack failed" }
+        if (-not (Test-Path kit\env\python.exe)) { throw "kit\env\python.exe missing" }
         Copy-Item testing\testing.py kit\testing\
         Copy-Item testing\tests\api\ray_gpu.py kit\testing\tests\api\
         Copy-Item -Recurse testing\raygpu_compare kit\testing\
