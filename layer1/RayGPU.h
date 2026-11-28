@@ -160,4 +160,8 @@ public:
 /* Vulkan compute backend (also macOS through MoltenVK). nullptr if absent. */
 Backend* GetVulkanBackend(std::string& error);
 
+/* Release the Vulkan device and instance. Later GetVulkanBackend calls
+ * return nullptr. */
+void ShutdownVulkanBackend();
+
 } // namespace raygpu
