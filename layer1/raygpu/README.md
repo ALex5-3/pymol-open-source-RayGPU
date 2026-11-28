@@ -57,6 +57,15 @@ and with `blather` it prints GPU timings.
 
 ## Building
 
+Windows with conda-forge (tested with an RTX 4070 Ti): install Visual Studio
+2022 Build Tools (C++ workload) and, in the conda environment, `vulkan-headers`,
+`glslang` and/or `shader-slang`, `cmake`, `ninja`, `glew`, `freetype`,
+`libpng`, `glm`, `numpy`. The NVIDIA, AMD or Intel driver provides the Vulkan
+runtime; the Vulkan SDK is not needed. conda-forge has no Windows headers for
+libxml2 or mmtf-cpp, so build from a Developer prompt with:
+
+    pip install --no-build-isolation --config-settings ray-gpu=yes --config-settings libxml=False --config-settings use-msgpackc=no .
+
 `setup.py --ray-gpu=auto` (the default) enables the GPU path when it finds the
 Vulkan headers (`vulkan/vulkan.h`, from the Vulkan SDK or a `vulkan-headers` /
 `libvulkan-dev` package) and a shader compiler:
