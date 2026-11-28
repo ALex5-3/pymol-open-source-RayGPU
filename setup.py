@@ -838,10 +838,17 @@ def compile_ray_gpu_kernel(generated_dir):
     glslang = shutil.which("glslangValidator")
     used = None
     if slangc:
+        # The Vulkan host requests API 1.1, which accepts SPIR-V up to 1.3;
+        # slangc emits a newer SPIR-V version by default.
         cmd = [slangc, src, "-entry", "main", "-stage", "compute",
-               "-target", "spirv", "-o", spv]
+               "-target", "spirv", "-profile", "spirv_1_3", "-o", spv]
         if subprocess.call(cmd) == 0:
             used = "slangc"
+        elif subprocess.call(cmd + ["-O0"]) == 0:
+            # some slangc packages (e.g. conda-forge on Windows) ship
+            # without the spirv-opt library and fail unless optimization
+            # is turned off
+            used = "slangc (-O0)"
             subprocess.call([slangc, src, "-entry", "main", "-stage", "compute",
                              "-target", "metal", "-o",
                              os.path.join(generated_dir, "raytrace.metal")])
