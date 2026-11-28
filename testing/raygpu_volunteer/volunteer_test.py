@@ -78,7 +78,7 @@ def probe_gpu(env):
     device = None
     for line in out.splitlines():
         if "Ray: GPU (" in line:
-            device = line.split("Ray: GPU (", 1)[1].split(")", 1)[0]
+            device = line.split("Ray: GPU (", 1)[1].split("): ", 1)[0]
             break
     warnings = [l.strip() for l in out.splitlines() if "Ray-Warning" in l
                 or "mvk-error" in l]
