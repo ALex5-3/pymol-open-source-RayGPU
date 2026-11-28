@@ -366,6 +366,7 @@ static void PackShades(CRay* I, std::vector<GShade>& shades)
     set4(s.c1, prm->c1, prm->no_lighting ? 1.0F : 0.0F);
     set4(s.c2, prm->c2, 0.0F);
     set4(s.c3, prm->c3, 0.0F);
+    set4(s.ic, prm->ic, (float) (int) prm->wobble);
     if (prm->type == cPrimTriangle) {
       /* per vertex transparency goes in the w of the vertex normals */
       const int vert = prm->vert;
@@ -401,14 +402,10 @@ static const char* Unsupported(CRay* I, RayGPURenderArgs& args)
     return "big endian host";
   if (I->bkgrd_data || args.bkrd_is_gradient)
     return "gradient or image background";
-  if (I->CheckInterior)
-    return "interior checking";
-  if (SettingGetGlobal_i(G, cSetting_ray_interior_color) != -1)
-    return "ray_interior_color";
-  if (SettingGetGlobal_i(G, cSetting_chromadepth))
-    return "chromadepth";
-  if (SettingGetGlobal_i(G, cSetting_ray_blend_colors))
-    return "ray_blend_colors";
+  const int interior_color = SettingGetGlobal_i(G, cSetting_ray_interior_color);
+  const bool check_interior = (interior_color != -1) || I->CheckInterior;
+  if (interior_color <= cColorExtCutoff)
+    return "color ramps";
   if (SettingGetGlobal_b(G, cSetting_ray_volume))
     return "ray_volume";
   if (SettingGetGlobal_f(G, cSetting_ray_shadow_decay_factor) != 0.0F)
@@ -434,8 +431,10 @@ static const char* Unsupported(CRay* I, RayGPURenderArgs& args)
     default:
       return "unknown primitive";
     }
-    if (prm->wobble)
-      return "ray_texture";
+    if (prm->wobble < 0 || prm->wobble > 5)
+      return "unknown ray_texture";
+    if (check_interior && prm->ic[0] <= (float) cColorExtCutoff)
+      return "color ramps";
     if (prm->ramped)
       return "color ramps";
     /* the tracer reads c2 only for cylinders, sausages and triangles and c3
@@ -687,8 +686,10 @@ static void FillParams(CRay* I, RayGPURenderArgs& args, GParams& P)
   {
     const int trans_mode = SettingGetGlobal_i(G, cSetting_transparency_mode);
     int backface_cull = SettingGetGlobal_i(G, cSetting_backface_cull);
-    if (two_sided || trans_mode == 1)
-      backface_cull = 0; /* interior colors and CheckInterior are on the CPU */
+    if (two_sided || trans_mode == 1 ||
+        SettingGetGlobal_i(G, cSetting_ray_interior_color) != -1 ||
+        I->CheckInterior)
+      backface_cull = 0;
     const float trans_cont = SettingGetGlobal_f(G, cSetting_ray_transparency_contrast);
     const bool trans_cont_flag = trans_cont > 1.0F;
     const float trans_spec_cut =
@@ -707,6 +708,53 @@ static void FillParams(CRay* I, RayGPURenderArgs& args, GParams& P)
     P.trans1[1] = SettingGetGlobal_f(G, cSetting_ray_transparency_oblique);
     P.trans1[2] = SettingGetGlobal_f(G, cSetting_ray_transparency_oblique_power);
     P.trans1[3] = SettingGetGlobal_f(G, cSetting_ray_trace_trans_cutoff);
+  }
+
+  /* interior color and ray_texture, as in RayTraceThread */
+  {
+    const int interior_color = SettingGetGlobal_i(G, cSetting_ray_interior_color);
+    const bool check_interior = (interior_color != -1) || I->CheckInterior;
+    P.inter0[0] = check_interior ? 1 : 0;
+    P.inter0[1] = SettingGetGlobal_i(G, cSetting_ray_interior_mode);
+    P.inter0[2] = SettingGetGlobal_i(G, cSetting_ray_interior_shadows) ? 1 : 0;
+    P.inter0[3] = SettingGetGlobal_i(G, cSetting_ray_interior_texture);
+    if (interior_color >= 0 || interior_color <= cColorExtCutoff)
+      P.inter1[0] = 0;
+    else if (interior_color == cColorAtomic)
+      P.inter1[0] = 1;
+    else
+      P.inter1[0] = 2;
+    if (check_interior) {
+      float inter[3] = {0.0F, 0.0F, 0.0F};
+      if (interior_color != -1)
+        ColorGetEncoded(G, interior_color, inter);
+      set4(P.inter_color, inter, 0.0F);
+      const float interior_reflect =
+          1.0F - SettingGetGlobal_f(G, cSetting_ray_interior_reflect);
+      float n[3] = {0.0F, 0.0F, 1.0F};
+      if (I->NBasis > 2) {
+        const float* ln = I->Basis[2].LightNormal;
+        n[0] = interior_reflect * ln[0];
+        n[1] = interior_reflect * ln[1];
+        n[2] = 1.0F + interior_reflect * ln[2];
+      }
+      normalize3f(n);
+      set4(P.inter_normal, n, 0.0F);
+    }
+    set4(P.wobble, I->WobbleParam, 0.0F);
+    P.inter1[1] = SettingGetGlobal_i(G, cSetting_chromadepth);
+    P.inter1[2] = SettingGetGlobal_i(G, cSetting_ray_blend_colors) ? 1 : 0;
+    P.blend[0] = SettingGetGlobal_f(G, cSetting_ray_blend_red);
+    P.blend[1] = SettingGetGlobal_f(G, cSetting_ray_blend_green);
+    P.blend[2] = SettingGetGlobal_f(G, cSetting_ray_blend_blue);
+    const float* m = I->ModelView;
+    for (int r = 0; r < 3; ++r) {
+      P.mv[r][0] = m[4 * r + 0];
+      P.mv[r][1] = m[4 * r + 1];
+      P.mv[r][2] = m[4 * r + 2];
+      P.mv[r][3] = m[12 + r];
+    }
+    memcpy(P.rnd, I->Random, sizeof(P.rnd));
   }
 }
 

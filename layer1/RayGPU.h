@@ -79,8 +79,9 @@ struct GShade {
   float n2[4];
   float v1[4];
   float v2[4];
+  float ic[4]; /* interior color, w = ray_texture mode (wobble) */
 };
-static_assert(sizeof(GShade) == 144, "GShade layout");
+static_assert(sizeof(GShade) == 160, "GShade layout");
 
 struct GLight {
   float light[4];
@@ -113,8 +114,19 @@ struct GParams {
   float trans1[4];
   float post0[4];
   int32_t post1[4];
+  /* interior color (clipped surfaces) and ray_texture */
+  int32_t inter0[4];   /* check_interior, ray_interior_mode,
+                          ray_interior_shadows, ray_interior_texture */
+  int32_t inter1[4];   /* interior color source (0 fixed, 1 atomic, 2 per
+                          primitive), chromadepth, ray_blend_colors, unused */
+  float inter_color[4]; /* fixed interior color */
+  float inter_normal[4];
+  float wobble[4];      /* ray_texture_settings, unused */
+  float blend[4];       /* ray_blend_red, green, blue, unused */
+  float mv[3][4];       /* ModelView rotation rows (m0 m1 m2 | m12), ... */
+  float rnd[256];       /* CRay::Random, the ray_texture noise table */
 };
-static_assert(sizeof(GParams) == 20 * 16, "GParams layout");
+static_assert(sizeof(GParams) == 29 * 16 + 1024, "GParams layout");
 
 /* Axis aligned box per primitive, used by the BVH builder. */
 struct AABB {
