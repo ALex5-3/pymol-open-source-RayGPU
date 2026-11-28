@@ -203,6 +203,7 @@ private:
   Buffer m_readback;
   std::vector<Buffer> m_staging;
   void releaseBuffers();
+  int m_new_buffers = 0; /* buffers created by the current render */
   std::string m_stats;
   std::string m_profile;
   std::string m_init_stats;
@@ -825,6 +826,7 @@ bool VulkanBackend::createBuffer(Buffer& b, VkDeviceSize size,
       b.size <= 2 * size + (VkDeviceSize(1) << 20))
     return true;
   destroyBuffer(b);
+  ++m_new_buffers;
   b.size = size;
   b.usage = usage;
   b.host_visible = host_visible;
@@ -923,6 +925,7 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   const size_t npix = f.width * f.height;
   const VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
+  m_new_buffers = 0;
   Buffer* bufs = m_bufs;
   Buffer* step_params = m_step_params;
   Buffer& readback = m_readback;
@@ -1277,27 +1280,38 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   }
 
   /* keep the buffers for the next render, unless they hold more than
-   * 1 GB, the render failed, or PYMOL_RAY_GPU_KEEP_BUFFERS=0 */
+   * 2 GB or a quarter of the GPU's largest memory heap, the render failed,
+   * or PYMOL_RAY_GPU_KEEP_BUFFERS=0 */
+  VkDeviceSize kept = m_readback.size;
+  bool released = false;
   {
-    VkDeviceSize kept = m_readback.size;
     for (auto& b : m_bufs)
       kept += b.size;
     for (auto& b : m_staging)
       kept += b.size;
     const char* keep_env = getenv("PYMOL_RAY_GPU_KEEP_BUFFERS");
-    if (!ok || kept > (VkDeviceSize(1) << 30) || (keep_env && keep_env[0] == '0'))
+    VkDeviceSize heap = 0;
+    for (uint32_t h = 0; h < m_memprops.memoryHeapCount; ++h)
+      if (m_memprops.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        heap = std::max(heap, m_memprops.memoryHeaps[h].size);
+    const VkDeviceSize limit = std::min(VkDeviceSize(2) << 30, std::max(heap / 4,
+                                                                    VkDeviceSize(256) << 20));
+    if (!ok || kept > limit || (keep_env && keep_env[0] == '0')) {
       releaseBuffers();
+      released = true;
+    }
   }
   p_free = ms_since(tp);
   {
     char buf[256];
     snprintf(buf, sizeof(buf),
         "alloc %.1f desc %.1f upload %.1f trace %.1f edge %.1f final %.1f read %.1f"
-        " free %.1f | upload MB %.1f",
+        " free %.1f | upload MB %.1f, %d new buffers, %.0f MB %s",
         p_alloc, p_desc, p_upload, p_trace, p_edge, p_final, p_read, p_free,
         (f.cam_prims.size() * sizeof(GPrim) + f.cam_nodes.size() * sizeof(GNode) +
             f.light_prims.size() * sizeof(GPrim) + f.light_nodes.size() * sizeof(GNode) +
-            f.shades.size() * sizeof(GShade) + f.glyphs.size() * 4) / 1048576.0);
+            f.shades.size() * sizeof(GShade) + f.glyphs.size() * 4) / 1048576.0,
+        m_new_buffers, kept / 1048576.0, released ? "released" : "kept");
     m_profile = buf;
   }
   return ok;
