@@ -2179,32 +2179,24 @@ void outline_draw(int x, int y, int width, int height)
 // transparent (for mag 4 without the window's last pixel, like the CPU), alpha = weighted sum >> shift. Integer math, so the result is
 // bit identical to the CPU.
 
-static const uint ANTI_W2[16] = {
-  1,  1,  1, 1,
-  1, 13, 13, 1,
-  1, 13, 13, 1,
-  1,  1,  1, 1 };
-static const uint ANTI_W3[25] = {
-  1, 1, 1, 1, 1,
-  1, 5, 5, 5, 1,
-  1, 5, 8, 5, 1,
-  1, 5, 5, 5, 1,
-  1, 1, 1, 1, 1 };
-static const uint ANTI_W4[36] = {
-  1, 1, 1, 1, 1, 1,
-  1, 5, 7, 7, 5, 1,
-  1, 7, 8, 8, 7, 1,
-  1, 7, 8, 8, 7, 1,
-  1, 5, 7, 7, 5, 1,
-  1, 1, 1, 1, 1, 1 };
-
-uint anti_weight(int mag, int i)
+// The weights are computed instead of read from constant arrays: a
+// dynamically indexed static array is a private array, which some drivers
+// (Intel) place in scratch memory for the whole kernel, slowing every step.
+// The tables they reproduce:
+//   mag 2 (4 x 4): border 1, inside 13
+//   mag 3 (5 x 5): border 1, inside 5, center 8
+//   mag 4 (6 x 6): border 1, inside corners 5, inside edges 7, center 8
+uint anti_weight(int mag, int j, int i)
 {
+  int n = mag + 2;
+  if (i == 0 || j == 0 || i == n - 1 || j == n - 1)
+    return 1u;
   if (mag == 2)
-    return ANTI_W2[i];
+    return 13u;
   if (mag == 3)
-    return ANTI_W3[i];
-  return ANTI_W4[i];
+    return (i == 2 && j == 2) ? 8u : 5u;
+  int edges = ((i == 1 || i == 4) ? 1 : 0) + ((j == 1 || j == 4) ? 1 : 0);
+  return (edges == 2) ? 5u : ((edges == 1) ? 7u : 8u);
 }
 
 void antialias(int x, int y, int mag)
@@ -2223,7 +2215,7 @@ void antialias(int x, int y, int mag)
   for (int j = 0; j < n; j++) {
     for (int i = 0; i < n; i++) {
       uint p = image[base + j * src_w + i];
-      uint w = anti_weight(mag, j * n + i);
+      uint w = anti_weight(mag, j, i);
       uint3 c = uint3(p & 0xFFu, (p >> 8) & 0xFFu, (p >> 16) & 0xFFu);
       uint a = (p >> 24) * w;
       wa += uint4(c * a, a);
