@@ -719,6 +719,17 @@ std::string RayGPUDeviceName()
   return s_device_name;
 }
 
+/* Tear the GPU down from Python's exit hooks (Py_Finalize), before the
+ * driver DLLs are unloaded. */
+static void RegisterShutdown()
+{
+  static bool registered = false;
+  if (!registered) {
+    registered = true;
+    Py_AtExit(raygpu::ShutdownVulkanBackend);
+  }
+}
+
 bool RayGPURender(CRay* I, RayGPURenderArgs& args)
 {
   using namespace raygpu;
@@ -734,6 +745,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   std::string error;
+  RegisterShutdown();
   Backend* backend = GetVulkanBackend(error);
   if (!backend) {
     static bool warned = false;
