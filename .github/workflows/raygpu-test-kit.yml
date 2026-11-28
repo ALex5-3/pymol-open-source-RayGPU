@@ -1,0 +1,95 @@
+name: GPU test kit for Windows
+
+# Builds a ready-to-run Windows download for volunteers: PyMOL with ray_gpu,
+# its own Python, and the GPU tests. Unzip it and double-click
+# RUN_GPU_TEST.bat. Published as the pre-release "gpu-test-kit" so it can be
+# downloaded without a GitHub account.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/raygpu-test-kit.yml"
+      - "testing/raygpu_volunteer/**"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-kit:
+    runs-on: windows-latest
+
+    env:
+      CONDA_ENV_NAME: "kit"
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install Miniforge
+      run: |
+        choco install miniforge3
+
+    - name: Add conda to PATH
+      run: |
+        echo "$env:CONDA" | Out-File -Append -FilePath $env:GITHUB_PATH
+        echo "$env:CONDA\Scripts" | Out-File -Append -FilePath $env:GITHUB_PATH
+
+    - name: Set up build environment
+      run: |
+        conda init powershell
+        conda install -n base -c conda-forge --override-channels -y conda-pack
+        conda create --name $env:CONDA_ENV_NAME -c conda-forge --override-channels -y `
+            python=3.12 pip numpy pillow `
+            freetype glew glm libpng libxml2-devel libnetcdf `
+            libvulkan-headers glslang
+
+    - name: Build PyMOL with ray_gpu
+      run: |
+        conda activate $env:CONDA_ENV_NAME
+        pip install -v --config-settings ray-gpu=yes .
+
+    - name: Assemble the kit
+      run: |
+        conda activate $env:CONDA_ENV_NAME
+        if (-not (Test-Path testing\raygpu_compare)) {
+          git fetch --depth 1 origin claude/project-thread-3dogx4
+          git checkout FETCH_HEAD -- testing/raygpu_compare
+        }
+        New-Item -ItemType Directory -Force kit\testing\tests\api | Out-Null
+        conda pack -n $env:CONDA_ENV_NAME --format no-archive -o kit\env
+        Copy-Item testing\testing.py kit\testing\
+        Copy-Item testing\tests\api\ray_gpu.py kit\testing\tests\api\
+        Copy-Item -Recurse testing\raygpu_compare kit\testing\
+        Copy-Item -Recurse testing\raygpu_volunteer kit\testing\
+        Copy-Item testing\raygpu_volunteer\kit\RUN_GPU_TEST.bat kit\
+        Copy-Item testing\raygpu_volunteer\kit\README.txt kit\
+        Remove-Item -Recurse -Force kit\testing\raygpu_volunteer\kit
+        7z a -tzip pymol-gpu-test-kit-windows.zip .\kit\*
+
+    - name: Smoke test the kit (CPU runner, no GPU expected)
+      shell: cmd
+      run: |
+        cd kit
+        env\Scripts\conda-unpack.exe
+        set PATH=%CD%\env;%CD%\env\Library\bin;%PATH%
+        env\python.exe -c "import pymol, numpy, PIL; print('kit imports ok')"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pymol-gpu-test-kit-windows
+        path: pymol-gpu-test-kit-windows.zip
+
+    - name: Publish as the gpu-test-kit pre-release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $notes = "Test kit for GPU ray tracing on Windows. Unzip, then double-click RUN_GPU_TEST.bat. Built from $env:GITHUB_SHA."
+        gh release view gpu-test-kit 2>$null
+        if ($LASTEXITCODE -eq 0) {
+          gh release upload gpu-test-kit pymol-gpu-test-kit-windows.zip --clobber
+          gh release edit gpu-test-kit --notes "$notes"
+        } else {
+          gh release create gpu-test-kit pymol-gpu-test-kit-windows.zip --prerelease `
+            --target $env:GITHUB_SHA --title "GPU test kit (Windows)" --notes "$notes"
+        }
+        exit 0
