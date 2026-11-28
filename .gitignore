@@ -3,3 +3,4 @@
 generated
 build
 .vscode
+*.egg-info
