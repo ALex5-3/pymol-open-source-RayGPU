@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15]
+        os: [macos-15, macos-26]
 
     runs-on: ${{ matrix.os }}
 
@@ -91,6 +91,12 @@ jobs:
         set ray_gpu, 1
         png /tmp/raygpu_probe.png, width=400, height=300, ray=1
         EOF
+        system_profiler SPDisplaysDataType | tee /tmp/raygpu_probe.gpu.txt
+        vulkaninfo --summary 2>&1 | tee -a /tmp/raygpu_probe.gpu.txt || true
+        # MoltenVK logs why a pipeline fails, and dumps the Metal shaders
+        mkdir -p /tmp/raygpu_probe.shaders
+        export MVK_CONFIG_LOG_LEVEL=4
+        export MVK_CONFIG_SHADER_DUMP_DIR=/tmp/raygpu_probe.shaders
         pymol -ckq /tmp/raygpu_probe.pml 2>&1 | tee /tmp/raygpu_probe.log
         if ! grep -q "Ray: GPU (" /tmp/raygpu_probe.log; then
           echo "::error::ray_gpu fell back to the CPU on ${{ matrix.os }}"
