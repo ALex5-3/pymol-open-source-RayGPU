@@ -97,29 +97,11 @@ struct BVHInput {
   const std::vector<float>& cen;
   std::vector<uint32_t>& order; /* tasks touch disjoint ranges only */
   int max_leaf, max_depth;
-  unsigned threads; /* helpers for the bounds and bins of big ranges */
 };
 
-/* Run fn(chunk, begin, end) over [begin, end) in `chunks` pieces. */
-template <typename F>
-void ChunkRun(uint32_t begin, uint32_t end, unsigned chunks, F fn)
-{
-  const uint32_t step = (end - begin + chunks - 1) / chunks;
-  std::vector<std::thread> pool;
-  for (unsigned c = 1; c < chunks; ++c) {
-    const uint32_t b = begin + c * step, e = std::min(end, b + step);
-    if (b < e)
-      pool.emplace_back([&fn, c, b, e]() { fn(c, b, e); });
-  }
-  fn(0u, begin, std::min(end, begin + step));
-  for (auto& t : pool)
-    t.join();
-}
 
 /* Build the subtree of `root`. Children with more than `share_above`
  * primitives go to `share` (when set), the rest are built here. */
-bool BVHChunked();
-
 void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
     std::atomic<uint32_t>& next_node, BVHTask root, uint32_t share_above,
     const std::function<void(const BVHTask&)>& share)
@@ -133,55 +115,24 @@ void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
   stack.push_back(root);
 
   constexpr int NBIN = 16;
-  constexpr uint32_t kChunkedRange = 65536;
 
   while (!stack.empty()) {
     BVHTask t = stack.back();
     stack.pop_back();
 
-    /* big ranges (top of the tree) compute bounds and bins in chunks on
-     * helper threads; min, max and counts do not depend on the order, so
-     * the split is the same */
-    const unsigned chunks = (t.end - t.begin >= kChunkedRange && in.threads > 1 && BVHChunked())
-                                ? std::min<unsigned>(in.threads, 16) : 1;
     float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
     float clo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float chi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    auto bounds = [&](uint32_t b0, uint32_t b1, float* l, float* h, float* cl, float* ch) {
-      for (uint32_t i = b0; i < b1; ++i) {
-        const AABB& b = boxes[order[i]];
-        const float* c = &cen[3 * order[i]];
-        for (int k = 0; k < 3; ++k) {
-          l[k] = std::min(l[k], b.lo[k]);
-          h[k] = std::max(h[k], b.hi[k]);
-          cl[k] = std::min(cl[k], c[k]);
-          ch[k] = std::max(ch[k], c[k]);
-        }
+    for (uint32_t i = t.begin; i < t.end; ++i) {
+      const AABB& b = boxes[order[i]];
+      const float* c = &cen[3 * order[i]];
+      for (int k = 0; k < 3; ++k) {
+        lo[k] = std::min(lo[k], b.lo[k]);
+        hi[k] = std::max(hi[k], b.hi[k]);
+        clo[k] = std::min(clo[k], c[k]);
+        chi[k] = std::max(chi[k], c[k]);
       }
-    };
-    if (chunks <= 1) {
-      bounds(t.begin, t.end, lo, hi, clo, chi);
-    } else {
-      std::vector<float> part(12 * chunks);
-      for (unsigned c = 0; c < chunks; ++c)
-        for (int k = 0; k < 3; ++k) {
-          part[12 * c + k] = FLT_MAX;
-          part[12 * c + 3 + k] = -FLT_MAX;
-          part[12 * c + 6 + k] = FLT_MAX;
-          part[12 * c + 9 + k] = -FLT_MAX;
-        }
-      ChunkRun(t.begin, t.end, chunks, [&](unsigned c, uint32_t b0, uint32_t b1) {
-        float* q = &part[12 * c];
-        bounds(b0, b1, q, q + 3, q + 6, q + 9);
-      });
-      for (unsigned c = 0; c < chunks; ++c)
-        for (int k = 0; k < 3; ++k) {
-          lo[k] = std::min(lo[k], part[12 * c + k]);
-          hi[k] = std::max(hi[k], part[12 * c + 3 + k]);
-          clo[k] = std::min(clo[k], part[12 * c + 6 + k]);
-          chi[k] = std::max(chi[k], part[12 * c + 9 + k]);
-        }
     }
 
     GNode& node = nodes[t.node];
@@ -223,33 +174,14 @@ void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
         int b = (int) ((cen[3 * prim + axis] - clo[axis]) * scale);
         return std::min(std::max(b, 0), NBIN - 1);
       };
-      auto fill = [&](uint32_t b0, uint32_t b1, Bin* bs) {
-        for (uint32_t i = b0; i < b1; ++i) {
-          Bin& bn = bs[bin_of(order[i])];
-          const AABB& b = boxes[order[i]];
-          for (int k = 0; k < 3; ++k) {
-            bn.lo[k] = std::min(bn.lo[k], b.lo[k]);
-            bn.hi[k] = std::max(bn.hi[k], b.hi[k]);
-          }
-          bn.n++;
+      for (uint32_t i = t.begin; i < t.end; ++i) {
+        Bin& bn = bins[bin_of(order[i])];
+        const AABB& b = boxes[order[i]];
+        for (int k = 0; k < 3; ++k) {
+          bn.lo[k] = std::min(bn.lo[k], b.lo[k]);
+          bn.hi[k] = std::max(bn.hi[k], b.hi[k]);
         }
-      };
-      if (chunks <= 1) {
-        fill(t.begin, t.end, bins);
-      } else {
-        std::vector<Bin> part((size_t) NBIN * chunks);
-        ChunkRun(t.begin, t.end, chunks, [&](unsigned c, uint32_t b0, uint32_t b1) {
-          fill(b0, b1, &part[(size_t) NBIN * c]);
-        });
-        for (unsigned c = 0; c < chunks; ++c)
-          for (int i = 0; i < NBIN; ++i) {
-            const Bin& q = part[(size_t) NBIN * c + i];
-            for (int k = 0; k < 3; ++k) {
-              bins[i].lo[k] = std::min(bins[i].lo[k], q.lo[k]);
-              bins[i].hi[k] = std::max(bins[i].hi[k], q.hi[k]);
-            }
-            bins[i].n += q.n;
-          }
+        bn.n++;
       }
       auto area = [](const float* l, const float* h) {
         float dx = h[0] - l[0], dy = h[1] - l[1], dz = h[2] - l[2];
@@ -324,14 +256,6 @@ void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
   }
 }
 
-/* PYMOL_RAY_GPU_BVH_CHUNKS=0 turns off the chunked bounds and bins of big
- * ranges (for timing comparisons) */
-bool BVHChunked()
-{
-  const char* env = getenv("PYMOL_RAY_GPU_BVH_CHUNKS");
-  return !(env && env[0] == '0');
-}
-
 unsigned BVHThreads()
 {
   if (const char* env = getenv("PYMOL_RAY_GPU_BVH_THREADS")) {
@@ -361,9 +285,7 @@ void BuildBVH(const std::vector<AABB>& boxes, std::vector<GNode>& nodes,
   /* splits never leave a side empty, so there are at most n leaves */
   nodes.assign(n > 1 ? 2 * (size_t) n - 1 : 1, GNode{});
   std::atomic<uint32_t> next_node{1};
-  if (!threads)
-    threads = BVHThreads();
-  BVHInput in{boxes, cen, order, max_leaf, max_depth, threads};
+  BVHInput in{boxes, cen, order, max_leaf, max_depth};
   const BVHTask root{0, 0, n, 0};
 
   if (!threads)
