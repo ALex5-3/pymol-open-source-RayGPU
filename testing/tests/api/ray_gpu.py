@@ -129,6 +129,28 @@ class TestRayGpu(testing.PyMOLTestCase):
             cmd.set('transparency_mode', mode)
             self._compare()
 
+    def _cones(self):
+        cones = []
+        for k in range(12):
+            x, y, z = (k % 4) * 4.0, (k // 4) * 4.0, (k % 3) * 2.0
+            r1 = 1.0 + 0.1 * k
+            r2 = (0.0, 0.3 * r1, 0.6 * r1)[k % 3]
+            cones += [27.0, x, y, z, x + 2.0, y + 1.0 + 0.2 * k, z - 2.0, r1, r2,
+                      1.0, 0.2, 0.2, 0.2, 0.4, 1.0, float(k % 2), float((k // 2) % 2)]
+        cmd.load_cgo(cones, 'cones')
+        cmd.orient('cones')
+        cmd.turn('x', 25)
+
+    def testCones(self):
+        self._cones()
+        cmd.set('orthoscopic', 1)
+        self._compare()
+
+    def testConesPerspective(self):
+        self._cones()
+        cmd.set('orthoscopic', 0)
+        self._compare()
+
     def testFallbackInteriorColor(self):
         # ray_interior_color is not on the GPU yet: falls back, images identical
         self._scene('surface')

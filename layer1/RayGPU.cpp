@@ -301,6 +301,26 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
       box_point(bx, end, pad);
       break;
     }
+    case cPrimCone: {
+      /* a = start, radius there (r1); b = unit axis, length; c.x = end
+       * radius (r2), c.zw = caps */
+      const float r = B->Radius[vert];
+      float end[3];
+      g.d[0] = cPrimCone;
+      set4(g.a, v, r);
+      set4(g.b, nrm, prm->l1);
+      g.c[0] = prm->r2;
+      g.c[2] = (float) (int) prm->cap1;
+      g.c[3] = (float) (int) prm->cap2;
+      end[0] = v[0] + nrm[0] * prm->l1;
+      end[1] = v[1] + nrm[1] * prm->l1;
+      end[2] = v[2] + nrm[2] * prm->l1;
+      /* the flat cap stand-in spheres sit up to one radius inside the ends */
+      const float pad = 2.0F * std::max(r, prm->r2);
+      box_point(bx, v, pad);
+      box_point(bx, end, pad);
+      break;
+    }
     case cPrimTriangle: {
       /* pre: [0..2] = v1 - v0, [3..5] = v2 - v0, and for the orthoscopic
        * precompute also [6] = valid, [7] = 1/det. The perspective precompute
@@ -405,13 +425,12 @@ static const char* Unsupported(CRay* I, RayGPURenderArgs& args)
     case cPrimCylinder:
     case cPrimSausage:
     case cPrimTriangle:
+    case cPrimCone:
       break;
     case cPrimCharacter:
       return "labels";
     case cPrimEllipsoid:
       return "ellipsoids";
-    case cPrimCone:
-      return "cones";
     default:
       return "unknown primitive";
     }
