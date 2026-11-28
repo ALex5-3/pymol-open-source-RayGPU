@@ -227,6 +227,7 @@ private:
   int m_new_pipelines = 0;  /* built by the current render */
   double m_pipeline_ms = 0; /* and how long that took */
   bool m_pipeline_stats = false; /* PYMOL_RAY_GPU_PIPELINE_STATS=1 */
+  bool m_shared_stack = false;   /* FEAT_SHARED_STACK, see init */
   void printPipelineStats(VkPipeline pipe, int step, uint32_t features);
   VkDescriptorPool m_pool = VK_NULL_HANDLE;
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
@@ -538,6 +539,17 @@ bool VulkanBackend::init(std::string& error)
   const double ms_device = ms_since(t);
   t = clock::now();
 
+  /* BVH stacks in shared memory where per thread arrays end up in slow
+   * scratch memory (Intel). PYMOL_RAY_GPU_SHARED_STACK=0/1 overrides. */
+  {
+    const char* env = getenv("PYMOL_RAY_GPU_SHARED_STACK");
+    if (env && (env[0] == '0' || env[0] == '1'))
+      m_shared_stack = env[0] == '1';
+    else
+      m_shared_stack = m_props.vendorID == 0x8086;
+    if (m_props.limits.maxComputeSharedMemorySize < 50 * 64 * 4)
+      m_shared_stack = false;
+  }
   if (!createPipeline(error))
     return false;
   const double ms_pipeline = ms_since(t);
@@ -659,9 +671,13 @@ bool VulkanBackend::createPipeline(std::string& error)
 VkPipeline VulkanBackend::getPipeline(int step, uint32_t features, std::string& error)
 {
   if (step < 0)
-    features = 0xFFFFFFFFu;
+    features = 0xFFFFu; /* every scene feature */
   else if (!StepUsesFeatures(step))
     features = 0u;
+  else
+    features &= 0xFFFFu;
+  if ((step < 0 || StepUsesFeatures(step)) && m_shared_stack)
+    features |= FEAT_SHARED_STACK;
   const uint64_t key = ((uint64_t) (step + 1) << 32) | features;
   auto it = m_pipelines.find(key);
   if (it != m_pipelines.end())
@@ -746,8 +762,8 @@ void VulkanBackend::printPipelineStats(VkPipeline pipe, int step, uint32_t featu
       }
       line += std::string(x.name) + "=" + v + "; ";
     }
-    fprintf(stderr, "RAYGPU-PIPESTATS step %d features %04x exe %u (%s): %s\n", step,
-        features & 0xFFFFu, e, props[e].name, line.c_str());
+    fprintf(stderr, "RAYGPU-PIPESTATS step %d features %05x exe %u (%s): %s\n", step,
+        features, e, props[e].name, line.c_str());
   }
   fflush(stderr);
 }
@@ -1482,10 +1498,10 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     char buf[256];
     snprintf(buf, sizeof(buf),
         "%d trace band(s), %d edge band(s)%s, %d submissions, longest %4.3f sec%s,"
-        " features %04x, %d new pipeline(s) %.0f ms",
+        " features %04x%s, %d new pipeline(s) %.0f ms",
         trace_bands, edge_bands, edge_list ? " (work list)" : "", n_submits, longest,
-        anti_mag ? ", antialias on the GPU" : "", Specialize() ? f.features : 0xFFFFu,
-        m_new_pipelines, m_pipeline_ms);
+        anti_mag ? ", antialias on the GPU" : "", Specialize() ? f.features & 0xFFFFu : 0xFFFFu,
+        m_shared_stack ? " (shared stack)" : "", m_new_pipelines, m_pipeline_ms);
     m_stats = buf;
   }
 

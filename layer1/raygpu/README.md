@@ -61,8 +61,16 @@ lights with shadows, spheres, sticks and cartoon). The images are the same
 as with one generic kernel: `PYMOL_RAY_GPU_SPECIALIZE=0` uses that generic
 kernel for every step, and `testing/raygpu_profile/specialize_check.py`
 renders a set of feature scenes both ways and checks they are byte
-identical. A few multiply-adds are marked `precise` so the compiler cannot
-fuse them differently in the smaller kernels. With `blather` the stats line
+identical. For that, `setup.py` marks every float add, multiply and dot
+product of the SPIR-V `NoContraction`, so no driver fuses them into FMAs
+(each smaller pipeline would otherwise fuse, and round, in other places;
+the CPU tracer does not fuse either, and the GPU images got slightly
+closer to the CPU ones). On Intel GPUs the BVH traversal stack lives in
+shared (workgroup) memory instead of a per thread array, which the Intel
+driver keeps in slow scratch memory; `PYMOL_RAY_GPU_SHARED_STACK=0/1`
+overrides that choice on any GPU. `PYMOL_RAY_GPU_PIPELINE_STATS=1` prints
+the driver's statistics (registers, scratch, instructions) of every
+pipeline it builds, where the driver reports them. With `blather` the stats line
 names the feature bits of the render and how many pipelines it had to build.
 
 The tracing passes (pass 1 and the edge pass) run in bands of rows, one GPU

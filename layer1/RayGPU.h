@@ -198,6 +198,8 @@ enum : uint32_t {
   FEAT_ORTHO = 0x2000u,
   FEAT_PERSP = 0x4000u,
   FEAT_COLOR_FX = 0x8000u,
+  /* set by the backend, per GPU: BVH stacks in shared memory */
+  FEAT_SHARED_STACK = 0x10000u,
 };
 
 class Backend
