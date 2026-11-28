@@ -882,23 +882,46 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
 
 } // namespace
 
+/*
+ * The backend is released by ShutdownVulkanBackend, which RayGPU.cpp runs
+ * from Python's exit hooks while the driver is still loaded. Releasing it
+ * later, from a C++ static destructor, crashes on Windows at process exit
+ * because the driver is already torn down by then.
+ */
+static std::mutex& BackendMutex()
+{
+  static std::mutex* m = new std::mutex; /* never freed, see above */
+  return *m;
+}
+static VulkanBackend* s_backend = nullptr;
+static bool s_tried = false;
+static std::string* s_init_error = nullptr;
+
 Backend* GetVulkanBackend(std::string& error)
 {
-  static std::mutex mutex;
-  static std::unique_ptr<VulkanBackend> backend;
-  static bool tried = false;
-  static std::string init_error;
-
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!tried) {
-    tried = true;
-    auto b = std::make_unique<VulkanBackend>();
-    if (b->init(init_error))
-      backend = std::move(b);
+  std::lock_guard<std::mutex> lock(BackendMutex());
+  if (!s_tried) {
+    s_tried = true;
+    s_init_error = new std::string;
+    auto* b = new VulkanBackend;
+    if (b->init(*s_init_error))
+      s_backend = b;
+    else
+      delete b;
   }
-  if (!backend)
-    error = init_error;
-  return backend.get();
+  if (!s_backend)
+    error = s_init_error ? *s_init_error : "GPU backend was shut down";
+  return s_backend;
+}
+
+void ShutdownVulkanBackend()
+{
+  std::lock_guard<std::mutex> lock(BackendMutex());
+  s_tried = true;
+  delete s_backend;
+  s_backend = nullptr;
+  if (s_init_error)
+    *s_init_error = "GPU backend was shut down";
 }
 
 } // namespace raygpu
