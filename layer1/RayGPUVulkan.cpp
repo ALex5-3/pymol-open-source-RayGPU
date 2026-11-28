@@ -114,6 +114,8 @@ struct Buffer {
   VkDeviceMemory memory = VK_NULL_HANDLE;
   VkDeviceSize size = 0;
   void* mapped = nullptr;
+  VkBufferUsageFlags usage = 0;
+  bool host_visible = false;
 };
 
 enum Binding {
@@ -193,6 +195,14 @@ private:
   VkDescriptorPool m_pool = VK_NULL_HANDLE;
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
   VkFence m_fence = VK_NULL_HANDLE;
+  /* Buffers are kept from one render to the next and reused while they
+   * fit, so a render does not pay for allocating (and the driver for
+   * clearing) hundreds of MB again. See releaseBuffers. */
+  Buffer m_bufs[B_COUNT];
+  Buffer m_step_params[S_COUNT];
+  Buffer m_readback;
+  std::vector<Buffer> m_staging;
+  void releaseBuffers();
   std::string m_stats;
   std::string m_profile;
   std::string m_init_stats;
@@ -762,9 +772,21 @@ void VulkanBackend::savePipelineCache(VkPipelineCache cache, size_t loaded_bytes
     m_cache_state += ", saved";
 }
 
+void VulkanBackend::releaseBuffers()
+{
+  for (auto& b : m_bufs)
+    destroyBuffer(b);
+  for (auto& b : m_step_params)
+    destroyBuffer(b);
+  destroyBuffer(m_readback);
+  for (auto& b : m_staging)
+    destroyBuffer(b);
+}
+
 void VulkanBackend::shutdown()
 {
   if (m_device) {
+    releaseBuffers();
     if (m_fence) vk.vkDestroyFence(m_device, m_fence, nullptr);
     if (m_cmdpool) vk.vkDestroyCommandPool(m_device, m_cmdpool, nullptr);
     if (m_pool) vk.vkDestroyDescriptorPool(m_device, m_pool, nullptr);
@@ -791,10 +813,21 @@ int VulkanBackend::findMemoryType(uint32_t bits, VkMemoryPropertyFlags want) con
   return -1;
 }
 
+/* Make `b` a buffer of at least `size` bytes. A buffer kept from an earlier
+ * render is reused when it has the same kind and is not much bigger than
+ * needed; otherwise it is replaced. */
 bool VulkanBackend::createBuffer(Buffer& b, VkDeviceSize size,
     VkBufferUsageFlags usage, bool host_visible, std::string& error)
 {
-  b.size = size ? size : 16;
+  if (!size)
+    size = 16;
+  if (b.buffer && b.usage == usage && b.host_visible == host_visible && size <= b.size &&
+      b.size <= 2 * size + (VkDeviceSize(1) << 20))
+    return true;
+  destroyBuffer(b);
+  b.size = size;
+  b.usage = usage;
+  b.host_visible = host_visible;
   VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bci.size = b.size;
   bci.usage = usage;
@@ -863,8 +896,12 @@ bool VulkanBackend::upload(Buffer& dst, const void* data, size_t bytes,
     memcpy(dst.mapped, data, bytes);
     return true;
   }
-  staging.emplace_back();
-  Buffer& s = staging.back();
+  const size_t si = pairs.size();
+  if (si >= staging.size()) {
+    error = "too many staging buffers";
+    return false;
+  }
+  Buffer& s = staging[si];
   if (!createBuffer(s, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, error))
     return false;
   memcpy(s.mapped, data, bytes);
@@ -886,10 +923,12 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   const size_t npix = f.width * f.height;
   const VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
-  Buffer bufs[B_COUNT];
-  Buffer step_params[S_COUNT], readback;
-  std::vector<Buffer> staging;
-  staging.reserve(32); /* pairs keep pointers into it: never reallocate */
+  Buffer* bufs = m_bufs;
+  Buffer* step_params = m_step_params;
+  Buffer& readback = m_readback;
+  std::vector<Buffer>& staging = m_staging;
+  if (staging.size() < 32)
+    staging.resize(32); /* pairs keep pointers into it: never reallocate */
   std::vector<VkBufferCopy> copies;
   std::vector<std::pair<Buffer*, Buffer*>> pairs;
   bool ok = true;
@@ -1237,13 +1276,18 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     m_stats = buf;
   }
 
-  for (auto& b : bufs)
-    destroyBuffer(b);
-  for (int st = 0; st < S_COUNT; ++st)
-    destroyBuffer(step_params[st]);
-  destroyBuffer(readback);
-  for (auto& s : staging)
-    destroyBuffer(s);
+  /* keep the buffers for the next render, unless they hold more than
+   * 1 GB, the render failed, or PYMOL_RAY_GPU_KEEP_BUFFERS=0 */
+  {
+    VkDeviceSize kept = m_readback.size;
+    for (auto& b : m_bufs)
+      kept += b.size;
+    for (auto& b : m_staging)
+      kept += b.size;
+    const char* keep_env = getenv("PYMOL_RAY_GPU_KEEP_BUFFERS");
+    if (!ok || kept > (VkDeviceSize(1) << 30) || (keep_env && keep_env[0] == '0'))
+      releaseBuffers();
+  }
   p_free = ms_since(tp);
   {
     char buf[256];
