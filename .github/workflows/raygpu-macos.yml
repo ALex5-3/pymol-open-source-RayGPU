@@ -1,0 +1,123 @@
+name: GPU ray tracing on macOS
+
+# Builds PyMOL with ray_gpu on GitHub's free Apple silicon runners and checks
+# whether the Vulkan path (MoltenVK on Metal) really runs there. The runners
+# are virtual machines with a paravirtualized GPU, so the first step only
+# prints what Vulkan and Metal see. The later steps fail loudly if the GPU
+# path silently falls back to the CPU.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/raygpu-macos.yml"
+      - "layer1/RayGPU*"
+      - "layer1/raygpu/**"
+
+jobs:
+  raygpu-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+
+    runs-on: ${{ matrix.os }}
+
+    env:
+      CONDA_ROOT: "/tmp/miniforge"
+      CONDA_ENV_NAME: "raygpu_env"
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install MoltenVK and the Vulkan loader
+      run: |
+        brew install molten-vk vulkan-loader vulkan-tools
+        ICD=$(find "$(brew --prefix)" -name 'MoltenVK_icd.json' 2>/dev/null | head -1)
+        echo "MoltenVK ICD: $ICD"
+        echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
+        echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+
+    - name: What GPU does this runner have
+      continue-on-error: true
+      run: |
+        sw_vers
+        system_profiler SPDisplaysDataType
+        vulkaninfo --summary
+
+    - name: Install Miniforge (arm64)
+      run: |
+        curl -L -o $CONDA_ROOT.sh https://github.com/conda-forge/miniforge/releases/download/24.11.0-0/Miniforge3-MacOSX-arm64.sh
+        bash $CONDA_ROOT.sh -b -p $CONDA_ROOT
+        echo "${CONDA_ROOT}/bin" >> "$GITHUB_PATH"
+
+    - name: Set up build environment
+      run: |
+        conda create --name $CONDA_ENV_NAME -c conda-forge --override-channels \
+            python=3.12 \
+            pip \
+            freetype \
+            glew \
+            glm \
+            libpng \
+            libxml2-devel \
+            libnetcdf \
+            nlohmann_json \
+            libvulkan-headers \
+            glslang
+
+    - name: Get additional sources
+      run: |
+        source activate $CONDA_ENV_NAME
+        git clone --depth 1 https://github.com/rcsb/mmtf-cpp.git
+        cp -R mmtf-cpp/include/* ${CONDA_PREFIX}/include/
+        git clone --depth 1 --single-branch --branch cpp_master https://github.com/msgpack/msgpack-c.git
+        cp -R msgpack-c/include/* ${CONDA_PREFIX}/include/
+
+    - name: Build PyMOL with ray_gpu
+      run: |
+        source activate $CONDA_ENV_NAME
+        export MACOSX_DEPLOYMENT_TARGET=12.0
+        pip install -v --config-settings ray-gpu=yes --config-settings json=True '.[dev]'
+
+    - name: Check that the GPU path really runs
+      run: |
+        source activate $CONDA_ENV_NAME
+        cat > /tmp/raygpu_probe.pml <<'EOF'
+        feedback enable, ray, blather
+        fragment trp
+        show_as sticks
+        orient
+        set ray_gpu, 1
+        png /tmp/raygpu_probe.png, width=400, height=300, ray=1
+        EOF
+        pymol -ckq /tmp/raygpu_probe.pml 2>&1 | tee /tmp/raygpu_probe.log
+        if ! grep -q "Ray: GPU (" /tmp/raygpu_probe.log; then
+          echo "::error::ray_gpu fell back to the CPU on ${{ matrix.os }}"
+          exit 1
+        fi
+
+    - name: API tests
+      run: |
+        source activate $CONDA_ENV_NAME
+        pymol -ckqy testing/testing.py --run testing/tests/api/ray_gpu.py
+
+    - name: CPU versus GPU comparison harness
+      run: |
+        source activate $CONDA_ENV_NAME
+        if [ ! -d testing/raygpu_compare ]; then
+          git fetch --depth 1 origin claude/project-thread-3dogx4
+          git checkout FETCH_HEAD -- testing/raygpu_compare
+        fi
+        python testing/raygpu_compare/raycompare.py reference --size 640x480 --repeat 1
+        python testing/raygpu_compare/raycompare.py compare --candidate gpu --repeat 1
+
+    - name: Upload results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: raygpu-${{ matrix.os }}
+        path: |
+          /tmp/raygpu_probe.*
+          testing/raygpu_compare/out/
+        if-no-files-found: ignore
