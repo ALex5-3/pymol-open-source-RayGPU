@@ -168,7 +168,7 @@ struct TileOffset {
 // kernel step (P.dims.z values), -1 = read P.dims.z
 [[vk::constant_id(0)]] const int SC_STEP = -1;
 // FEAT_* bits of the features the tracing steps may meet
-[[vk::constant_id(1)]] const uint SC_FEATURES = 0x0000FFFFu;
+[[vk::constant_id(1)]] const uint SC_FEATURES = 0xFFFFFFFFu;
 
 // bits 1 to 7: primitive types present (1 << PRIM_*)
 #define FEAT_TRANS     0x100u   // transparent primitives or vertices
@@ -179,10 +179,6 @@ struct TileOffset {
 #define FEAT_ORTHO     0x2000u  // orthoscopic camera
 #define FEAT_PERSP     0x4000u  // perspective camera
 #define FEAT_COLOR_FX  0x8000u  // chromadepth or ray_blend_colors
-// not a scene feature: keep the BVH traversal stacks in workgroup (shared)
-// memory instead of per thread arrays, which some GPUs (Intel) put in
-// slow scratch memory. Chosen per GPU by the host.
-#define FEAT_SHARED_STACK 0x10000u
 
 bool feat(uint f) { return (SC_FEATURES & f) != 0u; }
 
@@ -190,18 +186,6 @@ bool feat(uint f) { return (SC_FEATURES & f) != 0u; }
 bool is_type(uint type, uint t) { return feat(1u << t) && (type == t); }
 
 int kernel_step() { return (SC_STEP >= 0) ? SC_STEP : P.dims.z; }
-
-// BVH traversal stack. The tree builder limits depth to 48, so a stack
-// never holds more than 49 entries. In shared memory every thread of the
-// 8x8 group owns one column (entry k of lane l at k * 64 + l). The three
-// traversals never run at the same time, so they share it.
-#define STACK_DEPTH 50
-groupshared uint g_stack[STACK_DEPTH * 64];
-static uint g_lane;
-#define PUSH(v) { if (feat(FEAT_SHARED_STACK)) g_stack[uint(sp) * 64u + g_lane] = (v); \
-                  else stack[sp] = (v); sp++; }
-#define POP_TO(var) { sp--; if (feat(FEAT_SHARED_STACK)) var = g_stack[uint(sp) * 64u + g_lane]; \
-                       else var = stack[sp]; }
 
 // ---------------------------------------------------------------------------
 // Small helpers that copy PyMOL's semantics
@@ -1061,14 +1045,13 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
   float node_front = (feat(1u << PRIM_ELLIPSOID) && (P.flags2.y != 0)) ? min(front, 0.0)
                                                                        : front;
 
+  // The BVH builder limits depth to 48, so the stack never exceeds 49.
   uint stack[64];
   int sp = 0;
-  PUSH(0u);
+  stack[sp++] = 0u;
 
   while (sp > 0) {
-    uint top;
-    POP_TO(top);
-    GNode node = camNodes[top];
+    GNode node = camNodes[stack[--sp]];
     if (base.x < node.bmin.x || base.x > node.bmax.x ||
         base.y < node.bmin.y || base.y > node.bmax.y)
       continue;
@@ -1085,11 +1068,11 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
       uint l = first;
       uint r = first + 1u;
       if (camNodes[l].bmax.z >= camNodes[r].bmax.z) {
-        PUSH(r);
-        PUSH(l);
+        stack[sp++] = r;
+        stack[sp++] = l;
       } else {
-        PUSH(l);
-        PUSH(r);
+        stack[sp++] = l;
+        stack[sp++] = r;
       }
       continue;
     }
@@ -1151,12 +1134,10 @@ Hit trace_primary_persp(float3 base, float3 ray, float back_dist, int except1,
 
   uint stack[64];
   int sp = 0;
-  PUSH(0u);
+  stack[sp++] = 0u;
 
   while (sp > 0) {
-    uint top;
-    POP_TO(top);
-    GNode node = camNodes[top];
+    GNode node = camNodes[stack[--sp]];
     float tmax = min(h.dist, back_dist);
     if (ray_box(base, inv, node.bmin.xyz, node.bmax.xyz, tmax) == FLT_BIG)
       continue;
@@ -1169,11 +1150,11 @@ Hit trace_primary_persp(float3 base, float3 ray, float back_dist, int except1,
       float tl = ray_box(base, inv, camNodes[l].bmin.xyz, camNodes[l].bmax.xyz, tmax);
       float tr = ray_box(base, inv, camNodes[r].bmin.xyz, camNodes[r].bmax.xyz, tmax);
       if (tl <= tr) {
-        if (tr != FLT_BIG) PUSH(r);
-        if (tl != FLT_BIG) PUSH(l);
+        if (tr != FLT_BIG) stack[sp++] = r;
+        if (tl != FLT_BIG) stack[sp++] = l;
       } else {
-        if (tl != FLT_BIG) PUSH(l);
-        if (tr != FLT_BIG) PUSH(r);
+        if (tl != FLT_BIG) stack[sp++] = l;
+        if (tr != FLT_BIG) stack[sp++] = r;
       }
       continue;
     }
@@ -1274,12 +1255,10 @@ float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
 
   uint stack[64];
   int sp = 0;
-  PUSH(0u);
+  stack[sp++] = 0u;
 
   while (sp > 0) {
-    uint top;
-    POP_TO(top);
-    GNode node = lightNodes[node0 + top];
+    GNode node = lightNodes[node0 + stack[--sp]];
     if (base.x < node.bmin.x || base.x > node.bmax.x ||
         base.y < node.bmin.y || base.y > node.bmax.y)
       continue;
@@ -1289,8 +1268,8 @@ float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
     uint first = asuint(node.bmin.w);
     uint count = asuint(node.bmax.w);
     if (count == 0u) {
-      PUSH(first + 1u);
-      PUSH(first);
+      stack[sp++] = first + 1u;
+      stack[sp++] = first;
       continue;
     }
 
@@ -2408,9 +2387,8 @@ void edge_list_step(uint3 tid)
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+void main(uint3 tid : SV_DispatchThreadID)
 {
-  g_lane = lane;
   int width = P.dims.x;
   int height = P.dims.y;
   int x = int(tid.x) + tile.origin.x;

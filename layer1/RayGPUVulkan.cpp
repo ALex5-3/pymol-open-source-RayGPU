@@ -165,6 +165,49 @@ static bool StepUsesFeatures(int step)
 
 /* PYMOL_RAY_GPU_SPECIALIZE=0: one generic pipeline for every step, as
  * before the kernel was specialized (for comparing the two). */
+/* Marks every float add, subtract, multiply and dot product of a SPIR-V
+ * module NoContraction, so the driver fuses none of them into FMAs. With
+ * one pipeline per step and feature set, each smaller pipeline could
+ * otherwise fuse (and so round) in other places than the generic kernel,
+ * which changes a few pixels between them. The CPU tracer does not fuse
+ * either. Returns false (and leaves `out` empty) for malformed input. */
+static bool SpirvNoContraction(const uint32_t* words, size_t n, std::vector<uint32_t>& out)
+{
+  std::vector<uint32_t> results;
+  std::vector<bool> have;
+  size_t end_of_decorations = 0;
+  for (size_t i = 5; i < n;) {
+    const uint32_t len = words[i] >> 16, op = words[i] & 0xFFFFu;
+    if (len == 0 || i + len > n)
+      return false;
+    if (op == 71 || op == 72) { /* OpDecorate, OpMemberDecorate */
+      end_of_decorations = i + len;
+      if (op == 71 && len >= 3 && words[i + 2] == 42) { /* NoContraction */
+        if (have.size() <= words[i + 1])
+          have.resize(words[i + 1] + 1);
+        have[words[i + 1]] = true;
+      }
+    } else if (op == 129 || op == 131 || op == 133 || (op >= 142 && op <= 146) ||
+               op == 148) { /* FAdd FSub FMul *Times* Dot */
+      if (len >= 3)
+        results.push_back(words[i + 2]);
+    }
+    i += len;
+  }
+  if (!end_of_decorations)
+    return false;
+  out.assign(words, words + end_of_decorations);
+  for (uint32_t r : results) {
+    if (r < have.size() && have[r])
+      continue;
+    out.push_back((3u << 16) | 71u);
+    out.push_back(r);
+    out.push_back(42u);
+  }
+  out.insert(out.end(), words + end_of_decorations, words + n);
+  return true;
+}
+
 /* PYMOL_RAY_GPU_PIPELINE_STATS=1: print the driver's statistics of every
  * pipeline built (registers, spills, ...), where the driver offers them
  * (VK_KHR_pipeline_executable_properties). For tuning the kernel. */
@@ -227,7 +270,7 @@ private:
   int m_new_pipelines = 0;  /* built by the current render */
   double m_pipeline_ms = 0; /* and how long that took */
   bool m_pipeline_stats = false; /* PYMOL_RAY_GPU_PIPELINE_STATS=1 */
-  bool m_shared_stack = false;   /* FEAT_SHARED_STACK, see init */
+  bool m_no_fma = false;         /* kernel built without FMA fusion */
   void printPipelineStats(VkPipeline pipe, int step, uint32_t features);
   VkDescriptorPool m_pool = VK_NULL_HANDLE;
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
@@ -539,17 +582,6 @@ bool VulkanBackend::init(std::string& error)
   const double ms_device = ms_since(t);
   t = clock::now();
 
-  /* BVH stacks in shared memory where per thread arrays end up in slow
-   * scratch memory (Intel). PYMOL_RAY_GPU_SHARED_STACK=0/1 overrides. */
-  {
-    const char* env = getenv("PYMOL_RAY_GPU_SHARED_STACK");
-    if (env && (env[0] == '0' || env[0] == '1'))
-      m_shared_stack = env[0] == '1';
-    else
-      m_shared_stack = m_props.vendorID == 0x8086;
-    if (m_props.limits.maxComputeSharedMemorySize < 50 * 64 * 4)
-      m_shared_stack = false;
-  }
   if (!createPipeline(error))
     return false;
   const double ms_pipeline = ms_since(t);
@@ -590,6 +622,17 @@ bool VulkanBackend::createPipeline(std::string& error)
   VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   smci.codeSize = RayGPUKernelSpvWords * 4;
   smci.pCode = RayGPUKernelSpv;
+  /* No FMA fusion (see SpirvNoContraction) where it costs little: not on
+   * Intel GPUs, which lost a third of their speed without it.
+   * PYMOL_RAY_GPU_NO_FMA=0/1 chooses on any GPU. */
+  {
+    const char* env = getenv("PYMOL_RAY_GPU_NO_FMA");
+    if (env && (env[0] == '0' || env[0] == '1'))
+      m_no_fma = env[0] == '1';
+    else
+      m_no_fma = m_props.vendorID != 0x8086;
+  }
+  std::vector<uint32_t> nc_spv;
   std::vector<uint32_t> dev_spv; /* DEVTEST */
   if (const char* path = getenv("PYMOL_RAY_GPU_SPV")) {
     if (FILE* fp = fopen(path, "rb")) {
@@ -603,6 +646,12 @@ bool VulkanBackend::createPipeline(std::string& error)
       }
       fclose(fp);
     }
+  }
+  if (m_no_fma && SpirvNoContraction((const uint32_t*) smci.pCode, smci.codeSize / 4, nc_spv)) {
+    smci.codeSize = nc_spv.size() * 4;
+    smci.pCode = nc_spv.data();
+  } else {
+    m_no_fma = false;
   }
   VKCHECK(vk.vkCreateShaderModule(m_device, &smci, nullptr, &m_shader),
       "vkCreateShaderModule");
@@ -671,13 +720,9 @@ bool VulkanBackend::createPipeline(std::string& error)
 VkPipeline VulkanBackend::getPipeline(int step, uint32_t features, std::string& error)
 {
   if (step < 0)
-    features = 0xFFFFu; /* every scene feature */
+    features = 0xFFFFFFFFu;
   else if (!StepUsesFeatures(step))
     features = 0u;
-  else
-    features &= 0xFFFFu;
-  if ((step < 0 || StepUsesFeatures(step)) && m_shared_stack)
-    features |= FEAT_SHARED_STACK;
   const uint64_t key = ((uint64_t) (step + 1) << 32) | features;
   auto it = m_pipelines.find(key);
   if (it != m_pipelines.end())
@@ -762,8 +807,8 @@ void VulkanBackend::printPipelineStats(VkPipeline pipe, int step, uint32_t featu
       }
       line += std::string(x.name) + "=" + v + "; ";
     }
-    fprintf(stderr, "RAYGPU-PIPESTATS step %d features %05x exe %u (%s): %s\n", step,
-        features, e, props[e].name, line.c_str());
+    fprintf(stderr, "RAYGPU-PIPESTATS step %d features %04x exe %u (%s): %s\n", step,
+        features & 0xFFFFu, e, props[e].name, line.c_str());
   }
   fflush(stderr);
 }
@@ -1500,8 +1545,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
         "%d trace band(s), %d edge band(s)%s, %d submissions, longest %4.3f sec%s,"
         " features %04x%s, %d new pipeline(s) %.0f ms",
         trace_bands, edge_bands, edge_list ? " (work list)" : "", n_submits, longest,
-        anti_mag ? ", antialias on the GPU" : "", Specialize() ? f.features & 0xFFFFu : 0xFFFFu,
-        m_shared_stack ? " (shared stack)" : "", m_new_pipelines, m_pipeline_ms);
+        anti_mag ? ", antialias on the GPU" : "", Specialize() ? f.features : 0xFFFFu,
+        m_no_fma ? " no-FMA" : "", m_new_pipelines, m_pipeline_ms);
     m_stats = buf;
   }
 
