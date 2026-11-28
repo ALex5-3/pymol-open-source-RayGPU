@@ -31,6 +31,15 @@ on the CPU, on the supersampled GPU image.
    fog (three times), and the edge test that draws outlines (mode 1), edges
    only (mode 2) or quantized colors with edges (mode 3).
 
+The tracing passes (pass 1 and the edge pass) run in bands of rows, one GPU
+submission each, so no single call runs long enough for a driver watchdog to
+reset the GPU (Windows TDR, about 2 s). The first band holds about 65k
+pixels, and each next band is sized from the time the previous one took,
+aiming at 0.1 s and growing at most 1.5x. Banded images are identical to a
+single dispatch. `PYMOL_RAY_GPU_BAND_ROWS=<n>` forces a fixed band height,
+and `feedback enable, ray, blather` prints the band count and the longest
+submission.
+
 Shadow rays and orthoscopic primary rays run along -Z of their basis,
 exactly like the CPU tracer, so the hit routines are direct ports of
 `ZLineToSphere`, `ZLineToSphereCapped`, `ZLineClipPoint` and the triangle
