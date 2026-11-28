@@ -36,6 +36,7 @@ struct RayGPURenderArgs {
   float ambient = 0.0F;
   int ray_trace_mode = 0;
   int n_light = 0;
+  float fov = 0.0F;              /* perspective field of view (degrees) */
 };
 
 /*
@@ -79,20 +80,26 @@ struct GShade {
 };
 static_assert(sizeof(GShade) == 144, "GShade layout");
 
+struct GLight {
+  float light[4];
+  float spec[4];
+  float m0[4];
+  float m1[4];
+  float m2[4];
+  uint32_t off[4]; /* first node, first prim, has BVH, unused */
+};
+static_assert(sizeof(GLight) == 96, "GLight layout");
+
 struct GParams {
   int32_t dims[4];
   int32_t box[4];
   int32_t flags[4];
   int32_t flags2[4];
+  int32_t flags3[4];
   uint32_t words[4];
   float view[4];
   float clip[4];
   float fudge[4];
-  float light[4];
-  float spec[4];
-  float lm0[4];
-  float lm1[4];
-  float lm2[4];
   float shade0[4];
   float shade1[4];
   float shade2[4];
@@ -100,7 +107,7 @@ struct GParams {
   float bkrd[4];
   float edge[4];
 };
-static_assert(sizeof(GParams) == 19 * 16, "GParams layout");
+static_assert(sizeof(GParams) == 15 * 16, "GParams layout");
 
 /* Axis aligned box per primitive, used by the BVH builder. */
 struct AABB {
@@ -122,8 +129,9 @@ struct Frame {
   bool edge_pass = false;       /* run pass 2 with dims[2] == 1 */
   std::vector<GPrim> cam_prims;
   std::vector<GNode> cam_nodes;
-  std::vector<GPrim> light_prims; /* may be empty when shadows are off */
-  std::vector<GNode> light_nodes;
+  std::vector<GPrim> light_prims; /* all lights' trees, concatenated */
+  std::vector<GNode> light_nodes;  /* may be empty when shadows are off */
+  std::vector<GLight> lights;      /* one per directional light, may be empty */
   std::vector<GShade> shades;
   unsigned int* image = nullptr;  /* output, width * height */
   size_t width = 0, height = 0;

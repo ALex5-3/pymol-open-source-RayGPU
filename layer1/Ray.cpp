@@ -5878,6 +5878,7 @@ void RayRender(CRay * I, unsigned int *image, double timing,
       gpu_args.ambient = ambient;
       gpu_args.ray_trace_mode = ray_trace_mode;
       gpu_args.n_light = n_light;
+      gpu_args.fov = fov;
       gpu_rendered = RayGPURender(I, gpu_args);
     }
 

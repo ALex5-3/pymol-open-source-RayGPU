@@ -1,6 +1,6 @@
 # GPU ray tracing (`ray_gpu`)
 
-First milestone of a GPU path for `ray`/`png ray=1`. Off by default:
+GPU path for `ray`/`png ray=1` (milestones 1 and 2). Off by default:
 
     set ray_gpu, 1
 
@@ -17,25 +17,32 @@ and the edge oversampling pass are skipped. The antialias downsample
 
 1. checks that every primitive and setting is supported (list below) and
    otherwise returns false, so the CPU tracer runs as before;
-2. packs camera space primitives (`Basis[1]`) and, with shadows, light space
-   primitives (`Basis[2]`) into GPU records;
-3. builds one BVH per basis on the CPU (binned SAH, 4 primitives per leaf);
+2. packs camera space primitives (`Basis[1]`) and, with shadows, the light
+   space primitives of every directional light (`Basis[2]` onwards) into GPU
+   records;
+3. builds one BVH per basis on the CPU (binned SAH, 4 primitives per leaf),
+   so a scene with N lights has N + 1 trees;
 4. runs the kernel `raytrace.slang` through the Vulkan backend: pass 1 traces
    one sample per (supersampled) pixel and writes color and depth, pass 2
    re-traces pixels that `find_edge` flags (`ray_oversample_cutoff`) with the
    same four offsets as the CPU.
 
-Primary and shadow rays both run along -Z of their basis, exactly like the
-CPU tracer, so the hit routines are direct ports of `ZLineToSphere`,
-`ZLineToSphereCapped`, `ZLineClipPoint` and the triangle test in
-`BasisHitOrthoscopic` / `BasisHitShadow`. Shading is a port of the opaque,
-single pass branch of `RayTraceThread`.
+Shadow rays and orthoscopic primary rays run along -Z of their basis,
+exactly like the CPU tracer, so the hit routines are direct ports of
+`ZLineToSphere`, `ZLineToSphereCapped`, `ZLineClipPoint` and the triangle
+test in `BasisHitOrthoscopic` / `BasisHitShadow`. Perspective primary rays
+start on the front plane and point away from the eye at the origin, using
+ports of `LineToSphere`, `LineToSphereCapped`, `LineClipPoint` and the
+triangle test in `BasisHitPerspective`, with a general slab test for the BVH.
+Shading is a port of the opaque, single pass branch of `RayTraceThread`,
+looping over all lights for shadows and specular.
 
 ## Supported on the GPU
 
-* orthoscopic camera
+* orthoscopic and perspective camera (`field_of_view`)
 * spheres, cylinders (flat, round and open caps), sausages, triangles
-* `light_count` 1 or 2 (ambient plus one directional light), `ray_shadows`
+* `light_count` 1 to 10 (PyMOL's default is 2), `ray_shadows` per light,
+  `spec_count`, `ray_spec_local` (perspective)
 * `ambient`, `direct`, `reflect`, `power`, `reflect_power`,
   `ray_legacy_lighting`, `ray_direct_shade`, `ray_scatter`, specular
   (`specular`, `shininess`, `spec_*`), `ray_improve_shadows`
@@ -46,8 +53,7 @@ single pass branch of `RayTraceThread`.
 
 ## Falls back to the CPU
 
-perspective camera, `ray_trace_mode` outlines, more than one light, any
-transparency, labels, ellipsoids, cones, `ray_texture`, color ramps,
+`ray_trace_mode` outlines, any transparency, labels, ellipsoids, cones, `ray_texture`, color ramps,
 `ray_interior_color`, gradient or image backgrounds, chromadepth,
 `ray_blend_colors`, `ray_volume`, `ray_shadow_decay_factor`,
 `ray_clip_shadows`, big endian hosts.

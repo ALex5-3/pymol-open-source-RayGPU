@@ -249,7 +249,7 @@ static void box_point(AABB& b, const float* p, float pad)
  * Pack every primitive of one basis (camera or light space) into GPU records
  * and boxes. Returns false on a primitive type the kernel does not know.
  */
-static bool PackBasis(CRay* I, const CBasis* B, bool camera,
+static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
     std::vector<GPrim>& prims, std::vector<AABB>& boxes)
 {
   const int n = I->NPrimitive;
@@ -301,18 +301,22 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera,
       break;
     }
     case cPrimTriangle: {
+      /* pre: [0..2] = v1 - v0, [3..5] = v2 - v0, and for the orthoscopic
+       * precompute also [6] = valid, [7] = 1/det. The perspective precompute
+       * (BasisTrianglePrecomputePerspective) only has the edges, and
+       * perspective rays never cull. */
+      const bool ortho = !(camera && perspective);
       g.d[0] = cPrimTriangle;
-      g.d[2] = camera ? (uint32_t) (prm->cull != 0) : 0u;
+      g.d[2] = (camera && ortho) ? (uint32_t) (prm->cull != 0) : 0u;
       set4(g.a, v, 0.0F);
-      /* pre: [0..2] = v1 - v0, [3..5] = v2 - v0, [6] = valid, [7] = 1/det */
       g.b[0] = pre[0];
       g.b[1] = pre[1];
       g.b[2] = pre[2];
-      g.b[3] = pre[6] ? pre[7] : 0.0F;
+      g.b[3] = (ortho && pre[6]) ? pre[7] : 0.0F;
       g.c[0] = pre[3];
       g.c[1] = pre[4];
       g.c[2] = pre[5];
-      g.c[3] = pre[6];
+      g.c[3] = ortho ? pre[6] : 1.0F;
       float ext = 0.0F;
       for (int k = 0; k < 3; ++k)
         ext = std::max(ext, std::max(fabsf(pre[k]), fabsf(pre[3 + k])));
@@ -371,12 +375,8 @@ static void BuildTree(const std::vector<GPrim>& in, const std::vector<AABB>& box
 static const char* Unsupported(CRay* I, const RayGPURenderArgs& args)
 {
   PyMOLGlobals* G = I->G;
-  if (args.perspective)
-    return "perspective camera (set ray_orthoscopic or orthoscopic)";
   if (args.ray_trace_mode)
     return "ray_trace_mode outlines";
-  if (args.n_light > 2)
-    return "more than one directional light (light_count > 2)";
   if (I->BigEndian)
     return "big endian host";
   if (I->bkgrd_data || args.bkrd_is_gradient)
@@ -514,15 +514,76 @@ static void FillParams(CRay* I, const RayGPURenderArgs& args, GParams& P)
     invHgt = 1.0F / (float) height;
     invWdth = 1.0F / (float) width;
   }
-  const float invWdthRange = invWdth * I->Range[0];
-  const float invHgtRange = invHgt * I->Range[1];
+  float invWdthRange, invHgtRange, vol0, vol2;
+  if (args.perspective) {
+    /* subpixel offsets correspond to pixel sizes at the front of the slab */
+    const float height_range =
+        args.front * 2 * ((float) tan((args.fov / 2.0F) * PI / 180.0F));
+    const float width_range = height_range * (I->Range[0] / I->Range[1]);
+    invWdthRange = invWdth * width_range;
+    invHgtRange = invHgt * height_range;
+    vol0 = 0.0F - width_range / 2.0F; /* eye at the origin */
+    vol2 = 0.0F - height_range / 2.0F;
+  } else {
+    invWdthRange = invWdth * I->Range[0];
+    invHgtRange = invHgt * I->Range[1];
+    vol0 = I->Volume[0];
+    vol2 = I->Volume[2];
+  }
   const float border_offset = border ? (-1.50F + border / 2.0F) : 0.0F;
 
   /* active pixel box, as in RayRender */
-  int x_start = (int) ((width * (I->min_box[0] - I->Volume[0])) / I->Range[0]) - 2;
-  int x_stop = (int) ((width * (I->max_box[0] - I->Volume[0])) / I->Range[0]) + 2;
-  int y_stop = (int) ((height * (I->max_box[1] - I->Volume[2])) / I->Range[1]) + 2;
-  int y_start = (int) ((height * (I->min_box[1] - I->Volume[2])) / I->Range[1]) - 2;
+  int x_start = 0, x_stop = 0, y_start = 0, y_stop = 0;
+  if (args.perspective) {
+    if (I->min_box[2] > -args.front)
+      I->min_box[2] = -args.front;
+    if (I->max_box[2] > -args.front)
+      I->max_box[2] = -args.front;
+    for (int c = 0; c < 4; c++) {
+      float x_test = 0.0F, y_test = 0.0F;
+      switch (c) {
+      case 0:
+        x_test = -I->min_box[0] / I->min_box[2];
+        y_test = -I->min_box[1] / I->min_box[2];
+        break;
+      case 1:
+        x_test = -I->min_box[0] / I->max_box[2];
+        y_test = -I->min_box[1] / I->max_box[2];
+        break;
+      case 2:
+        x_test = -I->max_box[0] / I->min_box[2];
+        y_test = -I->max_box[1] / I->min_box[2];
+        break;
+      case 3:
+        x_test = -I->max_box[0] / I->max_box[2];
+        y_test = -I->max_box[1] / I->max_box[2];
+        break;
+      }
+      /* project onto back to get the effective range */
+      int x_pixel =
+          (int) (width * (((x_test * I->Volume[5]) - I->Volume[0]) / I->Range[0]));
+      int y_pixel =
+          (int) (height * (((y_test * I->Volume[5]) - I->Volume[2]) / I->Range[1]));
+      if (!c) {
+        x_start = x_stop = x_pixel;
+        y_start = y_stop = y_pixel;
+      } else {
+        x_start = std::min(x_start, x_pixel);
+        x_stop = std::max(x_stop, x_pixel);
+        y_start = std::min(y_start, y_pixel);
+        y_stop = std::max(y_stop, y_pixel);
+      }
+    }
+    x_start -= 2;
+    x_stop += 2;
+    y_start -= 2;
+    y_stop += 2;
+  } else {
+    x_start = (int) ((width * (I->min_box[0] - I->Volume[0])) / I->Range[0]) - 2;
+    x_stop = (int) ((width * (I->max_box[0] - I->Volume[0])) / I->Range[0]) + 2;
+    y_stop = (int) ((height * (I->max_box[1] - I->Volume[2])) / I->Range[1]) + 2;
+    y_start = (int) ((height * (I->min_box[1] - I->Volume[2])) / I->Range[1]) - 2;
+  }
   x_start = std::max(x_start, 0);
   y_start = std::max(y_start, 0);
   x_stop = std::min(x_stop, width);
@@ -544,13 +605,17 @@ static void FillParams(CRay* I, const RayGPURenderArgs& args, GParams& P)
   P.flags[2] = opaque_back ? 1 : 0;
   P.flags[3] = fog_flag;
   P.flags2[0] = fog_range_flag;
-  P.flags2[1] = (2 < spec_count + 2) ? 1 : 0;
+  P.flags2[1] = 0;
+  P.flags3[0] = args.perspective ? 1 : 0;
+  P.flags3[1] = SettingGetGlobal_i(G, cSetting_ray_spec_local) ? 1 : 0;
+  P.flags3[2] = std::max(n_basis - 2, 0);
+  P.flags3[3] = spec_count;
   P.flags2[2] = SettingGetGlobal_i(G, cSetting_ray_max_passes) > 0 ? 1 : 0;
   P.flags2[3] = args.oversample_cutoff;
   P.words[0] = args.background;
   P.words[1] = args.fore_mask;
-  P.view[0] = I->Volume[0];
-  P.view[1] = I->Volume[2];
+  P.view[0] = vol0;
+  P.view[1] = vol2;
   P.view[2] = invWdthRange;
   P.view[3] = invHgtRange;
   P.clip[0] = args.front;
@@ -564,14 +629,6 @@ static void FillParams(CRay* I, const RayGPURenderArgs& args, GParams& P)
   }
   P.fudge[2] = SettingGetGlobal_f(G, cSetting_ray_shadow_fudge);
   P.fudge[3] = SettingGetGlobal_f(G, cSetting_ray_improve_shadows);
-  if (n_basis > 2) {
-    const CBasis* L = I->Basis + 2;
-    set4(P.light, L->LightNormal, 0.0F);
-    set4(P.spec, L->SpecNormal, 0.0F);
-    set4(P.lm0, L->Matrix[0], 0.0F);
-    set4(P.lm1, L->Matrix[1], 0.0F);
-    set4(P.lm2, L->Matrix[2], 0.0F);
-  }
   P.shade0[0] = ambient;
   P.shade0[1] = direct;
   P.shade0[2] = lreflect;
@@ -641,15 +698,34 @@ bool RayGPURender(CRay* I, const RayGPURenderArgs& args)
   frame.height = args.height;
 
   {
-    std::vector<GPrim> prims;
+    std::vector<GPrim> prims, sorted;
     std::vector<AABB> boxes;
-    if (!PackBasis(I, I->Basis + 1, true, prims, boxes))
+    std::vector<GNode> nodes;
+    if (!PackBasis(I, I->Basis + 1, true, args.perspective, prims, boxes))
       return false;
     BuildTree(prims, boxes, frame.cam_prims, frame.cam_nodes);
-    if (frame.params.flags[0]) {
-      if (!PackBasis(I, I->Basis + 2, false, prims, boxes))
-        return false;
-      BuildTree(prims, boxes, frame.light_prims, frame.light_nodes);
+
+    /* one light space BVH per directional light (Basis[2..]) */
+    for (int bc = 2; bc < I->NBasis; ++bc) {
+      const CBasis* L = I->Basis + bc;
+      GLight gl;
+      memset(&gl, 0, sizeof(gl));
+      set4(gl.light, L->LightNormal, 0.0F);
+      set4(gl.spec, L->SpecNormal, 0.0F);
+      if (frame.params.flags[0]) {
+        set4(gl.m0, L->Matrix[0], 0.0F);
+        set4(gl.m1, L->Matrix[1], 0.0F);
+        set4(gl.m2, L->Matrix[2], 0.0F);
+        if (!PackBasis(I, L, false, false, prims, boxes))
+          return false;
+        BuildTree(prims, boxes, sorted, nodes);
+        gl.off[0] = (uint32_t) frame.light_nodes.size();
+        gl.off[1] = (uint32_t) frame.light_prims.size();
+        gl.off[2] = 1;
+        frame.light_nodes.insert(frame.light_nodes.end(), nodes.begin(), nodes.end());
+        frame.light_prims.insert(frame.light_prims.end(), sorted.begin(), sorted.end());
+      }
+      frame.lights.push_back(gl);
     }
   }
   PackShades(I, frame.shades);
