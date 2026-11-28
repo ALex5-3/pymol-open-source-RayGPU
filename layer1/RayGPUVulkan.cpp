@@ -152,6 +152,7 @@ public:
   bool init(std::string& error);
   const std::string& deviceName() const override { return m_name; }
   std::string lastStats() const override { return m_stats; }
+  std::string lastProfile() const override { return m_profile; }
   std::string initStats() const override { return m_init_stats; }
   bool render(const Frame& frame, std::string& error) override;
 
@@ -185,6 +186,7 @@ private:
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
   VkFence m_fence = VK_NULL_HANDLE;
   std::string m_stats;
+  std::string m_profile;
   std::string m_init_stats;
   std::string m_cache_state = "off";
   std::string m_name;
@@ -864,6 +866,13 @@ bool VulkanBackend::upload(Buffer& dst, const void* data, size_t bytes,
 
 bool VulkanBackend::render(const Frame& f, std::string& error)
 {
+  using pclock = std::chrono::steady_clock;
+  auto ms_since = [](pclock::time_point t) {
+    return std::chrono::duration<double, std::milli>(pclock::now() - t).count();
+  };
+  auto tp = pclock::now();
+  double p_alloc = 0, p_desc = 0, p_upload = 0, p_trace = 0, p_edge = 0, p_final = 0,
+         p_read = 0, p_free = 0;
   const size_t npix = f.width * f.height;
   const VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
@@ -931,6 +940,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   ok = ok && createBuffer(readback, out_pix * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
                  error);
 
+  p_alloc = ms_since(tp);
+  tp = pclock::now();
   VkDescriptorSet sets[S_COUNT] = {};
   if (ok) {
     vk.vkResetDescriptorPool(m_device, m_pool, 0);
@@ -1085,6 +1096,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     return bands;
   };
 
+  p_desc = ms_since(tp);
+  tp = pclock::now();
   /* 1. uploads */
   submit([&]() {
     for (size_t i = 0; i < pairs.size(); ++i)
@@ -1092,8 +1105,12 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
           &copies[i]);
   });
 
+  p_upload = ms_since(tp);
+  tp = pclock::now();
   /* 2. primary rays, shading and shadows */
   const int trace_bands = run_bands(S_TRACE);
+  p_trace = ms_since(tp);
+  tp = pclock::now();
 
   /* 3. edge oversampling: reads a frozen copy of the pass 1 image */
   int edge_bands = 0;
@@ -1104,6 +1121,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     });
     edge_bands = run_bands(S_EDGE);
   }
+  p_edge = ms_since(tp);
+  tp = pclock::now();
 
   /* 4. outlines (image space, cheap) and read back */
   submit([&]() {
@@ -1146,8 +1165,12 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
   });
 
+  p_final = ms_since(tp);
+  tp = pclock::now();
   if (ok)
     memcpy(anti_mag ? f.anti_image : f.image, readback.mapped, out_pix * 4);
+  p_read = ms_since(tp);
+  tp = pclock::now();
 
   {
     char buf[160];
@@ -1165,6 +1188,18 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   destroyBuffer(readback);
   for (auto& s : staging)
     destroyBuffer(s);
+  p_free = ms_since(tp);
+  {
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+        "alloc %.1f desc %.1f upload %.1f trace %.1f edge %.1f final %.1f read %.1f"
+        " free %.1f | upload MB %.1f",
+        p_alloc, p_desc, p_upload, p_trace, p_edge, p_final, p_read, p_free,
+        (f.cam_prims.size() * sizeof(GPrim) + f.cam_nodes.size() * sizeof(GNode) +
+            f.light_prims.size() * sizeof(GPrim) + f.light_nodes.size() * sizeof(GNode) +
+            f.shades.size() * sizeof(GShade) + f.glyphs.size() * 4) / 1048576.0);
+    m_profile = buf;
+  }
   return ok;
 }
 

@@ -5541,6 +5541,8 @@ void RayRender(CRay * I, unsigned int *image, double timing,
   int volume;
   const char * bg_image_filename;
   int ok = true;
+  const double t_render = UtilGetSeconds(I->G);
+  double t_expand = t_render, t_first = t_render;
 
   if(n_light > 10)
     n_light = 10;
@@ -5769,8 +5771,10 @@ void RayRender(CRay * I, unsigned int *image, double timing,
     ok &= !I->G->Interrupt;
     if (ok)
       ok &= RayExpandPrimitives(I);
+    t_expand = UtilGetSeconds(I->G);
     if (ok)
       ok &= RayTransformFirst(I, perspective, false);
+    t_first = UtilGetSeconds(I->G);
 
     OrthoBusyFast(I->G, 3, 20);
 
@@ -5884,6 +5888,11 @@ void RayRender(CRay * I, unsigned int *image, double timing,
       gpu_args.trace_word = trace_word;
       if(antialias > 1)
         gpu_args.anti_image = image_copy;
+      gpu_args.t_scene = timing;
+      gpu_args.t_render = t_render;
+      gpu_args.t_expand = t_expand;
+      gpu_args.t_first = t_first;
+      gpu_args.t_lights = UtilGetSeconds(I->G);
       gpu_rendered = RayGPURender(I, gpu_args);
       gpu_outline_done = gpu_rendered && gpu_args.outline_done;
       gpu_anti_done = gpu_rendered && gpu_args.anti_done;

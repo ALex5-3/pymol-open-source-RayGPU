@@ -920,6 +920,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   const double t0 = UtilGetSeconds(G);
+  double t_cam_pack = 0.0, t_cam_bvh = 0.0, t_light_pack = 0.0, t_light_bvh = 0.0;
 
   RayComputeBox(I);
 
@@ -944,9 +945,13 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
     std::vector<GPrim> prims, sorted;
     std::vector<AABB> boxes;
     std::vector<GNode> nodes;
+    double ta = UtilGetSeconds(G);
     if (!PackBasis(I, I->Basis + 1, true, args.perspective, prims, boxes))
       return false;
+    double tb = UtilGetSeconds(G);
     BuildTree(prims, boxes, frame.cam_prims, frame.cam_nodes);
+    t_cam_pack = tb - ta;
+    t_cam_bvh = UtilGetSeconds(G) - tb;
 
     /* one light space BVH per directional light (Basis[2..]) */
     for (int bc = 2; bc < I->NBasis; ++bc) {
@@ -959,9 +964,13 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
         set4(gl.m0, L->Matrix[0], 0.0F);
         set4(gl.m1, L->Matrix[1], 0.0F);
         set4(gl.m2, L->Matrix[2], 0.0F);
+        ta = UtilGetSeconds(G);
         if (!PackBasis(I, L, false, false, prims, boxes))
           return false;
+        tb = UtilGetSeconds(G);
         BuildTree(prims, boxes, sorted, nodes);
+        t_light_pack += tb - ta;
+        t_light_bvh += UtilGetSeconds(G) - tb;
         gl.off[0] = (uint32_t) frame.light_nodes.size();
         gl.off[1] = (uint32_t) frame.light_prims.size();
         gl.off[2] = 1;
@@ -980,6 +989,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   const double t1 = UtilGetSeconds(G);
+  const double t_shades = t1 - t0 - t_cam_pack - t_cam_bvh - t_light_pack - t_light_bvh;
 
   if (!backend->render(frame, error)) {
     PRINTFB(G, FB_Ray, FB_Warnings)
@@ -997,6 +1007,19 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
     s_device_name.c_str(), I->NPrimitive, (int) frame.cam_nodes.size(),
     (int) frame.light_nodes.size(), t1 - t0, t2 - t1,
     backend->lastStats().c_str() ENDFB(G);
+  /* stage times of this render in ms, for profiling (lines kept short:
+   * feedback lines are cut at FEEDBACK_MAX_OUTPUT) */
+  PRINTFB(G, FB_Ray, FB_Blather)
+    " Ray: GPU profile ms: scene %.1f expand %.1f camera %.1f lights %.1f\n",
+    1e3 * (args.t_render - args.t_scene), 1e3 * (args.t_expand - args.t_render),
+    1e3 * (args.t_first - args.t_expand), 1e3 * (args.t_lights - args.t_first) ENDFB(G);
+  PRINTFB(G, FB_Ray, FB_Blather)
+    " Ray: GPU profile ms: pack_cam %.1f bvh_cam %.1f pack_lights %.1f bvh_lights %.1f"
+    " other %.1f\n",
+    1e3 * t_cam_pack, 1e3 * t_cam_bvh, 1e3 * t_light_pack, 1e3 * t_light_bvh,
+    1e3 * (t_shades + (t0 - args.t_lights)) ENDFB(G);
+  PRINTFB(G, FB_Ray, FB_Blather)
+    " Ray: GPU profile ms: %s\n", backend->lastProfile().c_str() ENDFB(G);
   return true;
 }
 
