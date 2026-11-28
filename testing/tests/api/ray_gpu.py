@@ -151,6 +151,53 @@ class TestRayGpu(testing.PyMOLTestCase):
         cmd.set('orthoscopic', 0)
         self._compare()
 
+    def _compare_fresh(self, build, count=None):
+        # Renders each image from a freshly built scene: rendering the same
+        # labeled scene twice in one session can change label glyphs (CPU
+        # and GPU alike), so back to back renders are not comparable.
+        images = []
+        for gpu in (0, 1):
+            cmd.reinitialize()
+            build()
+            cmd.set('ray_gpu', gpu)
+            images.append(self.get_imagearray(width=W, height=H, ray=1))
+        cmd.set('ray_gpu', 0)
+        if count is None:
+            count = W * H // 500
+        self.assertImageEqual(images[0], images[1], delta=8, count=count)
+
+    def _labels(self, **settings):
+        def build():
+            self._scene('sticks')
+            cmd.label('name CA+CB+N+OH', 'name')
+            cmd.label('tyr and name C', '"Tyrosine"')
+            cmd.set('label_color', 'red', 'tyr')
+            cmd.set('label_size', 18)
+            for key, value in settings.items():
+                cmd.set(key, value)
+        return build
+
+    def testLabels(self):
+        self._compare_fresh(self._labels())
+
+    def testLabelsPerspective(self):
+        self._compare_fresh(self._labels(orthoscopic=0))
+
+    def testLabelsShadowsSpecularFog(self):
+        # label_shadow_mode 3: labels cast and receive shadows
+        self._compare_fresh(self._labels(label_shadow_mode=3,
+                                         ray_label_specular=0.3,
+                                         depth_cue=1, fog_start=0.2))
+
+    def testLabelsTransparentSurface(self):
+        def build():
+            self._labels(transparency=0.5, ray_opaque_background=0)()
+            cmd.show('surface')
+        self._compare_fresh(build)
+
+    def testLabelsOutline(self):
+        self._compare_fresh(self._labels(ray_trace_mode=1))
+
     def testFallbackInteriorColor(self):
         # ray_interior_color is not on the GPU yet: falls back, images identical
         self._scene('surface')

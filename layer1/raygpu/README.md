@@ -78,10 +78,16 @@ partial shadows with `ray_transparency_shadows`.
 * `ray_trace_mode` 1 to 3 outlines (`ray_trace_color`, `ray_trace_gain`,
   `ray_trace_slope_factor`, `ray_trace_depth_factor`,
   `ray_trace_disco_factor`), with fog
+* labels: each glyph is a camera facing quad (two triangles) textured with
+  its pixmap. The glyph pixmaps of a render are uploaded once into one
+  buffer and sampled like `CharacterInterpolate` (bilinear, same edge
+  handling), on primary rays and, with `label_shadow_mode` 2, on shadow
+  rays. Labels are not fogged, receive shadows only with
+  `label_shadow_mode` 1, and use `ray_label_specular`, like the CPU
 
 ## Falls back to the CPU
 
-labels, ellipsoids, `ray_texture`, color ramps, `ray_interior_color`, gradient or image backgrounds, chromadepth,
+ellipsoids, `ray_texture`, color ramps, `ray_interior_color`, gradient or image backgrounds, chromadepth,
 `ray_blend_colors`, `ray_volume`, `ray_shadow_decay_factor`,
 `ray_clip_shadows`, big endian hosts.
 

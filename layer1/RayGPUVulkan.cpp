@@ -118,6 +118,7 @@ enum Binding {
   B_LIGHTS,
   B_DELTA,  /* outline pass: depth gradients */
   B_DEPTH2, /* outline pass: depth fill target */
+  B_GLYPHS, /* label glyph texels */
   B_COUNT
 };
 
@@ -604,6 +605,12 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
                  staging, copies, pairs, error);
   ok = ok && upload(bufs[B_SHADES], f.shades.data(), f.shades.size() * sizeof(GShade),
                  SSBO, staging, copies, pairs, error);
+  {
+    static const uint32_t dummy_glyph = 0;
+    const bool have_glyphs = !f.glyphs.empty();
+    ok = ok && upload(bufs[B_GLYPHS], have_glyphs ? (const void*) f.glyphs.data() : &dummy_glyph,
+                   have_glyphs ? f.glyphs.size() * 4 : 4, SSBO, staging, copies, pairs, error);
+  }
   ok = ok && createBuffer(bufs[B_IMAGE], npix * 4,
                  SSBO | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, error);
   ok = ok && createBuffer(bufs[B_DEPTH], npix * 4,

@@ -24,6 +24,7 @@
 #define PRIM_CYLINDER 2
 #define PRIM_TRIANGLE 3
 #define PRIM_SAUSAGE  4
+#define PRIM_CHARACTER 5  // label glyph: a triangle textured by its pixmap
 #define PRIM_CONE     7
 
 #define CAP_NONE  0
@@ -45,6 +46,7 @@ struct GPrim {
   // cone:      a = start point, radius there; b = unit axis, length;
   //            c = (radius at the end, unused, cap1, cap2)
   // triangle:  c = edge 2 (v2 - v0), valid (det not ~0)
+  // character: same as a triangle
   float4 c;
   // x = type, y = shading id (CPU primitive index), z = cull flag,
   // w = asuint(primitive transparency)
@@ -68,6 +70,9 @@ struct GShade {
   float4 n2;
   float4 v1;      // triangle vertices 1 and 2 (vertex 0 is in GPrim.a)
   float4 v2;
+  // character: c1..c3 = glyph texel coordinates of the corners, n0..n2 =
+  // vertex normals, nf.w = first word of the glyph in 'glyphs',
+  // v1.w = glyph width, v2.w = glyph height (float values, exact below 2^24)
 };
 
 // One directional light (CPU Basis[2 + i]).
@@ -84,7 +89,7 @@ struct Params {
   int4   dims;      // width, height, mode (0 trace, 1 edge pass), n_basis
   int4   box;       // x_start, x_stop, y_start, y_stop
   int4   flags;     // shadows, two_sided, orig_opaque_back, fog_flag
-  int4   flags2;    // fog_range_flag, unused, can_hit (max_pass > 0), edge cutoff
+  int4   flags2;    // fog_range_flag, label_shadow_mode, can_hit (max_pass > 0), edge cutoff
   int4   flags3;    // perspective, spec_local, n_lights, spec_count
   uint4  words;     // background, fore_mask, unused, unused
   float4 view;      // vol0, vol2, invWdthRange, invHgtRange
@@ -93,7 +98,7 @@ struct Params {
   float4 shade0;    // ambient, direct, lreflect, direct_shade
   float4 shade1;    // power, reflect_power, legacy, ray_scatter
   float4 shade2;    // spec_reflect, spec_power, spec_direct, spec_direct_power
-  float4 fog;       // fog, fog_start, inv1minusFogStart, unused
+  float4 fog;       // fog, fog_start, inv1minusFogStart, ray_label_specular
   float4 bkrd;      // background rgb in 0..1 (gamma adjusted), unused
   float4 edge;      // edge_width, edge_height, persist_cutoff,
                     // outline disco_f before the gain (the CPU scales the
@@ -125,6 +130,8 @@ struct TileOffset {
 };
 [[vk::push_constant]] ConstantBuffer<TileOffset> tile;
 [[vk::binding(11, 0)]] RWStructuredBuffer<float> depthTmp;   // outline pass
+// Label glyph pixmaps, one RGBA texel per word (r in the low byte).
+[[vk::binding(12, 0)]] StructuredBuffer<uint> glyphs;
 
 // ---------------------------------------------------------------------------
 // Small helpers that copy PyMOL's semantics
@@ -506,7 +513,7 @@ bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fud
   uint type = pr.d.x;
   float radius = pr.a.w;
 
-  if (type == PRIM_TRIANGLE) {
+  if (type == PRIM_TRIANGLE || type == PRIM_CHARACTER) {
     if (primary && pr.d.z != 0u)
       return false;            // back face culled (primary rays only)
     if (pr.c.w == 0.0)
@@ -736,7 +743,7 @@ bool intersect_prim_ray(GPrim pr, float3 base, float3 ray, float fudge0, float f
   uint type = pr.d.x;
   float radius = pr.a.w;
 
-  if (type == PRIM_TRIANGLE) {
+  if (type == PRIM_TRIANGLE || type == PRIM_CHARACTER) {
     float3 d10 = pr.b.xyz;
     float3 d20 = pr.c.xyz;
     float3 pvec = cross(ray, d20);
@@ -957,6 +964,56 @@ Hit trace_primary_persp(float3 base, float3 ray, float back_dist, int except1,
   return h;
 }
 
+// ---------------------------------------------------------------------------
+// Labels: CharacterInterpolate (layer1/Character.cpp), bilinear lookup in a
+// glyph pixmap with the same edge handling. Returns the transparency
+// (1 - alpha) and the color in 'rgb'.
+
+float4 glyph_texel(uint off, int w, int h, int idx)
+{
+  if (idx < 0 || idx >= w * h)
+    return float4(0.0, 0.0, 0.0, 0.0);
+  uint t = glyphs[off + uint(idx)];
+  return float4(float(t & 0xFFu), float((t >> 8) & 0xFFu),
+                float((t >> 16) & 0xFFu), float(t >> 24));
+}
+
+float glyph_lookup(GShade s, float3 tc, out float3 rgb)
+{
+  uint off = uint(s.nf.w);
+  int w = int(s.v1.w);
+  int h = int(s.v2.w);
+  rgb = float3(0.0, 0.0, 0.0);
+  if (w <= 0 || h <= 0)
+    return 1.0;
+  int x = int(tc.x);
+  int y = int(tc.y);
+  int x1 = x + 1;
+  int y1 = y + 1;
+  float xdiff = tc.x - float(x);
+  float ydiff = tc.y - float(y);
+  float xdiff1 = 1.0 - xdiff;
+  float ydiff1 = 1.0 - ydiff;
+  float4 zero = float4(0.0, 0.0, 0.0, 0.0);
+  // the CPU tests only these bounds for each corner
+  float4 sx0 = (x < 0 || x > (w - 1)) ? zero : glyph_texel(off, w, h, w * y + x);
+  float4 sx1 = (x1 < 0 || x1 > (w - 1)) ? zero : glyph_texel(off, w, h, w * y + x1);
+  float4 sy0 = (y1 < 0 || y1 > (h - 1)) ? zero : glyph_texel(off, w, h, w * y1 + x);
+  float4 sy1 = (x1 < 0 || x1 > (w - 1) || y1 < 0 || y1 > (h - 1))
+                   ? zero : glyph_texel(off, w, h, w * y1 + x1);
+  float4 i0 = (xdiff1 * sx0) + (xdiff * sx1);
+  float4 i1 = (xdiff1 * sy0) + (xdiff * sy1);
+  const float inv255 = 1.0 / 255.0;
+  rgb = ((ydiff1 * i0.xyz) + (ydiff * i1.xyz)) * inv255;
+  return (255.0 - ((ydiff1 * i0.w) + (ydiff * i1.w))) * inv255;
+}
+
+float3 glyph_coord(GShade s, float tri1, float tri2)
+{
+  float w2 = 1.0 - (tri1 + tri2);
+  return (s.c2.xyz * tri1) + (s.c3.xyz * tri2) + (s.c1.xyz * w2);
+}
+
 // Shadow ray along -Z in a light's space, excluding one shading id
 // (BasisHitShadow without nearest_shadow). Returns 'lit': 0 for an opaque
 // blocker, sqrt of the most opaque transparent blocker's transparency with
@@ -992,6 +1049,9 @@ float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
       GPrim pr = lightPrims[prim0 + first + k];
       if (pr.d.y == exclude)
         continue;
+      // labels cast shadows only with label_shadow_mode bit 2
+      if (pr.d.x == PRIM_CHARACTER && (P.flags2.y & 2) == 0)
+        continue;
       float ptrans = prim_trans(pr);
       float dist, t1, t2;
       float3 sph;
@@ -1000,7 +1060,10 @@ float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
       if (!(dist > -kR_SMALL4))
         continue;
       float trans = 0.0;
-      if (ptrans != 0.0) {
+      if (pr.d.x == PRIM_CHARACTER) {
+        float3 rgb;
+        trans = glyph_lookup(shades[pr.d.y], glyph_coord(shades[pr.d.y], t1, t2), rgb);
+      } else if (ptrans != 0.0) {
         if (pr.d.x == PRIM_TRIANGLE) {
           GShade s = shades[pr.d.y];
           trans = (s.n1.w * t1) + (s.n2.w * t2) + (s.n0.w * (1.0 - (t1 + t2)));
@@ -1084,6 +1147,7 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
   bool two_sided = (P.flags.y != 0);
   float front = P.clip.x;
   float inv_trans_cont = P.trans0.y;
+  bool is_label = (type == PRIM_CHARACTER);
 
   trans = prim_trans(pr);
   if ((trans != 0.0) && (P.flags4.w != 0))
@@ -1111,6 +1175,16 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
                                 P.fudge.w);
     }
     flat_dotgle = persp ? -dot(ray, s.nf.xyz) : s.nf.z;
+  } else if (type == PRIM_CHARACTER) {
+    // no ray_improve_shadows projection, and the flat test is the
+    // orthoscopic one even with perspective
+    float w2 = 1.0 - (h.tri1 + h.tri2);
+    sn = s.n1.xyz * h.tri1;
+    sn = s.n2.xyz * h.tri2 + sn;
+    sn = s.n0.xyz * w2 + sn;
+    sn = normalize_safe(sn);
+    trans = glyph_lookup(s, glyph_coord(s, h.tri1, h.tri2), fc);
+    flat_dotgle = s.nf.z;
   } else {
     sn = normalize_safe(impact - h.sph);
     if (type == PRIM_SPHERE)
@@ -1173,7 +1247,8 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
     for (int li = 0; li < n_lights; li++) {
       GLight L = lights[li];
       lit = 1.0;
-      if (P.flags.x != 0 && L.off.z != 0u) {
+      // labels receive shadows only with label_shadow_mode bit 1
+      if (P.flags.x != 0 && L.off.z != 0u && (!is_label || (P.flags2.y & 1) != 0)) {
         float3 sbase = mul_light(L, impact);
         sbase.z -= P.fudge.z;
         lit = trace_shadow(sbase, sid, L.off.x, L.off.y);
@@ -1200,7 +1275,10 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
           }
           if (ds < 0.0)
             ds = 0.0;
-          excess += pow(ds, P.shade2.y) * P.shade2.x * lit;
+          if (is_label)
+            excess += pow(ds, P.shade2.y) * P.shade2.x * lit * P.fog.w;
+          else
+            excess += pow(ds, P.shade2.y) * P.shade2.x * lit;
         }
       }
     }
@@ -1229,7 +1307,8 @@ float4 shade_hit(Hit h, float3 base, float3 ray, bool persp, int pass,
   float trans_spec_cut = P.trans0.w;
   float trans_spec_scale = P.trans1.x;
 
-  if ((n_basis != 0) && (P.flags.w != 0)) {
+  // labels are never fogged
+  if ((n_basis != 0) && (P.flags.w != 0) && !is_label) {
     ffact = persp ? (front + impact.z) * P.clip.w
                   : (front - h.dist) * P.clip.w;
     if (P.flags2.x != 0)
@@ -1385,10 +1464,12 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     if (pixel_flag)
       pixel = pack_rgba(outc, opaque);
 
+    bool label_hit = hit && (camPrims[h.index].d.x == PRIM_CHARACTER);
+
     if ((pass > 0) && (persist < 1.0)) {
       float mix_in;
       if (hit) {
-        if (fog_flag) {
+        if (fog_flag && !label_hit) {
           if (trans_cont_flag && (ffact > 0.5)) {
             mix_in = 2.0 * (persist * (1.0 - ffact) +
                             (pow(persist, trans_cont) * (ffact - 0.5))) *
@@ -1432,7 +1513,7 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     }
 
     if (persp)
-      nudge = ray * (h.dist + 0.00001);
+      nudge = ray * (label_hit ? h.dist : (h.dist + 0.00001));
     last_pixel = pixel;
     except2 = except1;
     except1 = int(pr.d.y);
