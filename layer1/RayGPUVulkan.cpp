@@ -1110,8 +1110,10 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
  * itself if nothing started it.
  *
  * The state is never freed: a background init may still be running while
- * the process exits, and its mutex must outlive it. The backend itself is
- * released at exit only when no init is in flight.
+ * the process exits, and its mutex must outlive it. The backend is released
+ * by ShutdownVulkanBackend, which RayGPU.cpp runs from Python's exit hooks,
+ * while the driver is still loaded. Releasing it later, from a C++ static
+ * destructor, crashes on Windows because the driver is already torn down.
  */
 namespace
 {
@@ -1150,18 +1152,23 @@ void RunInit()
   st.cv.notify_all();
 }
 
-struct ExitCleanup {
-  ~ExitCleanup()
-  {
-    InitState& st = State();
-    std::lock_guard<std::mutex> lock(st.mutex);
-    if (st.done && st.backend) {
-      delete st.backend;
-      st.backend = nullptr;
-    }
-  }
-} s_exit_cleanup;
 } // namespace
+
+void ShutdownVulkanBackend()
+{
+  InitState& st = State();
+  std::unique_lock<std::mutex> lock(st.mutex);
+  if (!st.started)
+    return;
+  /* let a background init finish before releasing what it made */
+  st.cv.wait(lock, [&] { return st.done; });
+  if (const char* v = getenv("PYMOL_RAY_GPU_EXIT"))
+    if (!strcmp(v, "leak"))
+      return; /* debugging aid: leave the device to the OS */
+  delete st.backend;
+  st.backend = nullptr;
+  st.error = "GPU backend was shut down";
+}
 
 void StartVulkanBackendInit()
 {
