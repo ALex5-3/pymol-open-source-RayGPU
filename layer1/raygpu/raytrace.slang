@@ -24,6 +24,7 @@
 #define PRIM_CYLINDER 2
 #define PRIM_TRIANGLE 3
 #define PRIM_SAUSAGE  4
+#define PRIM_CONE     7
 
 #define CAP_NONE  0
 #define CAP_FLAT  1
@@ -41,6 +42,8 @@ struct GPrim {
   // triangle:  b = edge 1 (v1 - v0), 1/det
   float4 b;
   // cylinder:  c = (perp0, perp1, cap1, cap2)
+  // cone:      a = start point, radius there; b = unit axis, length;
+  //            c = (radius at the end, unused, cap1, cap2)
   // triangle:  c = edge 2 (v2 - v0), valid (det not ~0)
   float4 c;
   // x = type, y = shading id (CPU primitive index), z = cull flag,
@@ -347,6 +350,151 @@ bool zline_to_sphere_capped(float3 base, float3 p, float3 dir, float radius,
 // Primitive intersection along -Z. Returns true with dist (and the extra
 // shading inputs) when the ray hits. No range checks here.
 
+// Flat cap of a cone (in ConeLineToSphereCapped): where the ray meets the
+// cap disc at 'p' (radius 'r'), and the stand-in sphere center one radius
+// into the cone ('inward' is +dir for the start cap, -dir for the end cap).
+bool cone_flat_cap(float3 base, float3 ray, float3 p, float3 dir, float r,
+                   float3 inward, out float3 sphere)
+{
+  sphere = float3(0.0, 0.0, 0.0);
+  float3 diff = p - base;
+  float3 proj = dir * dot(diff, dir);
+  float len_proj = length(proj);
+  float dangle = dot(proj, ray) / len_proj;
+  if (abs(dangle) < 0.0001)    // kR_SMALL5 in Basis.cpp
+    return false;
+  len_proj /= dangle;
+  sphere = base + ray * len_proj;
+  if (length(sphere - p) > r)
+    return false;
+  sphere += inward * r;
+  return true;
+}
+
+// ConeLineToSphereCapped: the cone from 'p0' (radius) along unit 'dir'
+// to maxial (small_radius) becomes a virtual sphere at the hit, so the
+// usual sphere hit and normal code applies. The CPU solves the quadratic in
+// doubles with absolute coordinates; here the same quadratic is written in
+// coordinates relative to near_p, which keeps float precision without
+// needing double support (MoltenVK has none).
+bool cone_line_to_sphere_capped(float3 base, float3 ray, float3 p0, float3 dir,
+                                float radius, float small_radius, float maxial,
+                                int cap1, int cap2, out float3 sphere,
+                                out float asum, out float sph_rad,
+                                out float sph_rad_sq)
+{
+  sphere = float3(0.0, 0.0, 0.0);
+  asum = 0.0;
+  sph_rad = 0.0;
+  sph_rad_sq = 0.0;
+
+  {
+    float3 intra = p0 - base;
+    float3 perp_axis = normalize_safe(cross(ray, dir));
+    float perp_dist = abs(dot(intra, perp_axis));
+    if (perp_dist > radius)
+      return false;
+  }
+
+  float dangle = dot(ray, dir);
+  float ab_dangle = abs(dangle);
+
+  float spread = (radius - small_radius) / maxial;
+  float orig_axial_len = radius / spread;
+  float3 orig = p0 + dir * orig_axial_len;
+  float3 base2orig = orig - base;
+  float3 radial = base2orig - dir * dot(base2orig, dir);
+  float radial_len_sq = dot(radial, radial);
+  float b2o_len_sq = dot(base2orig, base2orig);
+  float b2o_axial_len = sqrt1(b2o_len_sq - radial_len_sq);
+  float b2o_radial_len = sqrt1(radial_len_sq);
+  float b2o_spread = b2o_radial_len / b2o_axial_len;
+  bool base_inside_cone = (b2o_spread < spread);
+  float b2o_len = sqrt(b2o_len_sq);
+  float3 b2o_normal = (b2o_len > 0.0001) ? base2orig / b2o_len : float3(0.0, 0.0, 0.0);
+
+  float axial_sum;
+  if (ab_dangle > kR_SMALL4) {
+    float ray_extend = b2o_axial_len / dangle;
+    if (dot(b2o_normal, dir) < 0.0)
+      ray_extend = -ray_extend;
+    float3 near_p = base + ray * ray_extend;
+
+    float3 w = orig - near_p;
+    float dA = dangle;
+    float dA2 = dA * dA;
+    float dw = dot(dir, w);
+    float rw = dot(ray, w);
+    float partC = dot(ray, ray) - 2.0 * dA * dA + dA2 * (dot(dir, dir) - spread * spread);
+    float g = dA * dw - rw;
+    float partB = dA2 * (4.0 * g * g - 4.0 * dot(w, w) * partC);
+    if (partB < 0.0)
+      return false;            // no real solutions
+    float partBroot = sqrt(partB);
+    float partA = -dA2 * dw + dA * rw;
+    float shift1 = (partA + partBroot * 0.5) / partC;
+    float shift2 = (partA - partBroot * 0.5) / partC;
+
+    float axial_sum1 = orig_axial_len + shift1;
+    float axial_sum2 = orig_axial_len + shift2;
+
+    if (dangle > 0.0) {
+      // cone is narrowing in parallel with the ray
+      axial_sum = (shift1 < shift2) ? axial_sum1 : axial_sum2;
+      if ((axial_sum < 0.0) || (base_inside_cone && (axial_sum < orig_axial_len))) {
+        if (cap1 != CAP_FLAT)
+          return false;
+        if (!cone_flat_cap(base, ray, p0, dir, radius, dir, sphere))
+          return false;
+        sph_rad = radius;
+        sph_rad_sq = radius * radius;
+        asum = 0.0;
+        return true;
+      } else if (axial_sum > maxial) {
+        return false;
+      }
+    } else {
+      // cone is narrowing against the ray
+      if (shift1 < shift2) {
+        axial_sum = axial_sum2;
+        if (axial_sum > orig_axial_len)
+          axial_sum = axial_sum1;
+      } else {
+        axial_sum = axial_sum1;
+        if (axial_sum > orig_axial_len)
+          axial_sum = axial_sum2;
+      }
+      if (axial_sum < 0.0) {
+        return false;
+      } else if (axial_sum >= maxial) {
+        if (cap2 != CAP_FLAT)
+          return false;
+        float3 fpoint = p0 + dir * maxial;
+        if (!cone_flat_cap(base, ray, fpoint, dir, small_radius, -dir, sphere))
+          return false;
+        sph_rad = small_radius;
+        sph_rad_sq = small_radius * small_radius;
+        asum = maxial;
+        return true;
+      }
+    }
+  } else {
+    axial_sum = orig_axial_len - b2o_axial_len;
+    if ((axial_sum < 0.0) || (axial_sum > maxial))
+      return false;
+  }
+
+  // normal hit in the mid-section of the cone
+  float radius_at_hit = radius - spread * axial_sum;
+  float adjustment = radius_at_hit * spread;
+  asum = axial_sum;            // color blend based on the actual hit location
+  axial_sum -= adjustment;
+  sphere = dir * axial_sum + p0;
+  sph_rad_sq = (radius_at_hit * radius_at_hit) + (adjustment * adjustment);
+  sph_rad = sqrt(sph_rad_sq);
+  return true;
+}
+
 bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fudge1,
                     out float dist, out float tri1, out float tri2,
                     out float3 sph)
@@ -387,6 +535,14 @@ bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fud
   } else if (type == PRIM_SAUSAGE) {
     if (!zline_to_sphere(base, pr.a.xyz, pr.b.xyz, radius, pr.b.w, pr.c.xy,
                          center, asum))
+      return false;
+  } else if (type == PRIM_CONE) {
+    // shadow rays treat both cone ends as flat caps (BasisHitShadow)
+    int cap1 = primary ? int(pr.c.z) : CAP_FLAT;
+    int cap2 = primary ? int(pr.c.w) : CAP_FLAT;
+    if (!cone_line_to_sphere_capped(base, float3(0.0, 0.0, -1.0), pr.a.xyz, pr.b.xyz,
+                                    radius, pr.c.x, pr.b.w, cap1, cap2, center, asum,
+                                    radius, r2))
       return false;
   }
 
@@ -612,7 +768,14 @@ bool intersect_prim_ray(GPrim pr, float3 base, float3 ray, float fudge0, float f
     if (!line_to_sphere(base, ray, pr.a.xyz, pr.b.xyz, radius, pr.b.w, center, asum))
       return false;
   }
-  if (!line_clip_point(base, ray, center, radius, radius * radius, dist))
+  float r2 = radius * radius;
+  if (type == PRIM_CONE) {
+    if (!cone_line_to_sphere_capped(base, ray, pr.a.xyz, pr.b.xyz, radius, pr.c.x,
+                                    pr.b.w, int(pr.c.z), int(pr.c.w), center, asum,
+                                    radius, r2))
+      return false;
+  }
+  if (!line_clip_point(base, ray, center, radius, r2, dist))
     return false;
   sph = center;
   if (type != PRIM_SPHERE && pr.b.w > kR_SMALL4)
