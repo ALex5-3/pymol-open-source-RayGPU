@@ -17,19 +17,24 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <direct.h>
 #else
 #include <dlfcn.h>
+#include <sys/stat.h>
 #endif
 
 /* SPIR-V for raygpu/raytrace.slang, generated at build time. */
@@ -73,6 +78,9 @@ struct VkApi {
   VKFN(vkDestroyPipelineLayout);
   VKFN(vkCreateComputePipelines);
   VKFN(vkDestroyPipeline);
+  VKFN(vkCreatePipelineCache);
+  VKFN(vkDestroyPipelineCache);
+  VKFN(vkGetPipelineCacheData);
   VKFN(vkCreateDescriptorPool);
   VKFN(vkDestroyDescriptorPool);
   VKFN(vkResetDescriptorPool);
@@ -141,10 +149,14 @@ public:
   bool init(std::string& error);
   const std::string& deviceName() const override { return m_name; }
   std::string lastStats() const override { return m_stats; }
+  std::string initStats() const override { return m_init_stats; }
   bool render(const Frame& frame, std::string& error) override;
 
 private:
   bool loadLoader(std::string& error);
+  bool createPipeline(std::string& error);
+  std::vector<char> loadPipelineCache();
+  void savePipelineCache(VkPipelineCache cache, size_t loaded_bytes);
   int findMemoryType(uint32_t bits, VkMemoryPropertyFlags want) const;
   bool createBuffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage,
       bool host_visible, std::string& error);
@@ -170,8 +182,11 @@ private:
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
   VkFence m_fence = VK_NULL_HANDLE;
   std::string m_stats;
+  std::string m_init_stats;
+  std::string m_cache_state = "off";
   std::string m_name;
   std::string m_device_list;
+  VkPhysicalDeviceProperties m_props{};
 };
 
 #define VKCHECK(expr, what)                                                    \
@@ -229,8 +244,16 @@ bool VulkanBackend::init(std::string& error)
     error = "PyMOL was built without a compiled ray tracing kernel";
     return false;
   }
+  using clock = std::chrono::steady_clock;
+  auto ms_since = [](clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+  };
+  const auto t_start = clock::now();
+  auto t = t_start;
   if (!loadLoader(error))
     return false;
+  const double ms_loader = ms_since(t);
+  t = clock::now();
 
   /* instance, with portability enumeration when available (MoltenVK) */
   std::vector<const char*> inst_ext;
@@ -258,6 +281,8 @@ bool VulkanBackend::init(std::string& error)
   ici.enabledExtensionCount = (uint32_t) inst_ext.size();
   ici.ppEnabledExtensionNames = inst_ext.data();
   VKCHECK(vk.vkCreateInstance(&ici, nullptr, &m_instance), "vkCreateInstance");
+  const double ms_instance = ms_since(t);
+  t = clock::now();
 
 #define LOADI(name) vk.name = (PFN_##name) vk.vkGetInstanceProcAddr(m_instance, #name)
   LOADI(vkDestroyInstance);
@@ -355,7 +380,10 @@ bool VulkanBackend::init(std::string& error)
     return false;
   }
   m_name = best_props.deviceName;
+  m_props = best_props;
   vk.vkGetPhysicalDeviceMemoryProperties(m_phys, &m_memprops);
+  const double ms_enumerate = ms_since(t);
+  t = clock::now();
 
   /* device (enable portability subset when the driver requires it) */
   std::vector<const char*> dev_ext;
@@ -399,6 +427,9 @@ bool VulkanBackend::init(std::string& error)
   LOADD(vkDestroyPipelineLayout);
   LOADD(vkCreateComputePipelines);
   LOADD(vkDestroyPipeline);
+  LOADD(vkCreatePipelineCache);
+  LOADD(vkDestroyPipelineCache);
+  LOADD(vkGetPipelineCacheData);
   LOADD(vkCreateDescriptorPool);
   LOADD(vkDestroyDescriptorPool);
   LOADD(vkResetDescriptorPool);
@@ -425,7 +456,46 @@ bool VulkanBackend::init(std::string& error)
 
   vk.vkGetDeviceQueue(m_device, m_queue_family, 0, &m_queue);
 
-  /* pipeline */
+  const double ms_device = ms_since(t);
+  t = clock::now();
+
+  if (!createPipeline(error))
+    return false;
+  const double ms_pipeline = ms_since(t);
+  t = clock::now();
+
+  VkDescriptorPoolSize sizes[2] = {
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, S_COUNT},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, S_COUNT * (B_COUNT - 1)},
+  };
+  VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  dpci.maxSets = S_COUNT;
+  dpci.poolSizeCount = 2;
+  dpci.pPoolSizes = sizes;
+  VKCHECK(vk.vkCreateDescriptorPool(m_device, &dpci, nullptr, &m_pool),
+      "vkCreateDescriptorPool");
+
+  VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  cpi.queueFamilyIndex = m_queue_family;
+  VKCHECK(vk.vkCreateCommandPool(m_device, &cpi, nullptr, &m_cmdpool),
+      "vkCreateCommandPool");
+
+  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VKCHECK(vk.vkCreateFence(m_device, &fci, nullptr, &m_fence), "vkCreateFence");
+  const double ms_rest = ms_since(t);
+
+  char buf[320];
+  snprintf(buf, sizeof(buf),
+      "init %.0f ms (loader %.0f, instance %.0f, enumerate %.0f, device %.0f,"
+      " pipeline %.0f, other %.0f), pipeline cache %s",
+      ms_since(t_start), ms_loader, ms_instance, ms_enumerate, ms_device,
+      ms_pipeline, ms_rest, m_cache_state.c_str());
+  m_init_stats = buf;
+  return true;
+}
+
+bool VulkanBackend::createPipeline(std::string& error)
+{
   VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   smci.codeSize = RayGPUKernelSpvWords * 4;
   smci.pCode = RayGPUKernelSpv;
@@ -463,29 +533,218 @@ bool VulkanBackend::init(std::string& error)
   cpci.stage.module = m_shader;
   cpci.stage.pName = "main";
   cpci.layout = m_layout;
-  VKCHECK(vk.vkCreateComputePipelines(
-              m_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &m_pipeline),
-      "vkCreateComputePipelines");
-
-  VkDescriptorPoolSize sizes[2] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, S_COUNT},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, S_COUNT * (B_COUNT - 1)},
-  };
-  VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  dpci.maxSets = S_COUNT;
-  dpci.poolSizeCount = 2;
-  dpci.pPoolSizes = sizes;
-  VKCHECK(vk.vkCreateDescriptorPool(m_device, &dpci, nullptr, &m_pool),
-      "vkCreateDescriptorPool");
-
-  VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-  cpi.queueFamilyIndex = m_queue_family;
-  VKCHECK(vk.vkCreateCommandPool(m_device, &cpi, nullptr, &m_cmdpool),
-      "vkCreateCommandPool");
-
-  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VKCHECK(vk.vkCreateFence(m_device, &fci, nullptr, &m_fence), "vkCreateFence");
+  /* A pipeline cache saved by an earlier session lets drivers without their
+   * own shader cache skip compiling the kernel. */
+  const std::vector<char> cached = loadPipelineCache();
+  VkPipelineCache cache = VK_NULL_HANDLE;
+  VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  pcci.initialDataSize = cached.size();
+  pcci.pInitialData = cached.empty() ? nullptr : cached.data();
+  if (vk.vkCreatePipelineCache(m_device, &pcci, nullptr, &cache) != VK_SUCCESS) {
+    cache = VK_NULL_HANDLE;
+    m_cache_state = "unavailable";
+  }
+  const VkResult r = vk.vkCreateComputePipelines(
+      m_device, cache, 1, &cpci, nullptr, &m_pipeline);
+  if (r == VK_SUCCESS && cache)
+    savePipelineCache(cache, cached.size());
+  if (cache)
+    vk.vkDestroyPipelineCache(m_device, cache, nullptr);
+  VKCHECK(r, "vkCreateComputePipelines");
   return true;
+}
+
+/* ---- pipeline cache on disk ------------------------------------------ */
+
+/* PYMOL_RAY_GPU_PIPELINE_CACHE=0 turns the cache off, any other value is a
+ * directory to use instead of the per-user cache directory. */
+#ifdef _WIN32
+typedef std::wstring PathString;
+#define PATH_LIT(x) L##x
+#else
+typedef std::string PathString;
+#define PATH_LIT(x) x
+#endif
+
+static bool CacheDisabled()
+{
+  const char* v = getenv("PYMOL_RAY_GPU_PIPELINE_CACHE");
+  return v && (!strcmp(v, "0") || !strcmp(v, "off"));
+}
+
+static void MakeDir(const PathString& dir)
+{
+#ifdef _WIN32
+  _wmkdir(dir.c_str());
+#else
+  mkdir(dir.c_str(), 0755);
+#endif
+}
+
+/* Returns the cache directory (created if missing), or empty. */
+static PathString CacheDir()
+{
+#ifdef _WIN32
+  if (const wchar_t* v = _wgetenv(L"PYMOL_RAY_GPU_PIPELINE_CACHE")) {
+    if (*v) {
+      MakeDir(v);
+      return v;
+    }
+  }
+  const wchar_t* base = _wgetenv(L"LOCALAPPDATA");
+  if (!base || !*base)
+    return {};
+  PathString dir = PathString(base) + L"\\pymol";
+  MakeDir(dir);
+  dir += L"\\cache";
+  MakeDir(dir);
+  return dir;
+#else
+  if (const char* v = getenv("PYMOL_RAY_GPU_PIPELINE_CACHE")) {
+    if (*v) {
+      MakeDir(v);
+      return v;
+    }
+  }
+  const char* home = getenv("HOME");
+  PathString dir;
+#if defined(__APPLE__)
+  if (!home || !*home)
+    return {};
+  dir = PathString(home) + "/Library/Caches/pymol";
+#else
+  const char* xdg = getenv("XDG_CACHE_HOME");
+  if (xdg && *xdg) {
+    dir = xdg;
+  } else {
+    if (!home || !*home)
+      return {};
+    dir = PathString(home) + "/.cache";
+  }
+  MakeDir(dir);
+  dir += "/pymol";
+#endif
+  MakeDir(dir);
+  return dir;
+#endif
+}
+
+static FILE* OpenFile(const PathString& path, bool write)
+{
+#ifdef _WIN32
+  return _wfopen(path.c_str(), write ? L"wb" : L"rb");
+#else
+  return fopen(path.c_str(), write ? "wb" : "rb");
+#endif
+}
+
+/* FNV-1a over the kernel, so a rebuilt kernel starts a fresh cache file
+ * instead of piling up stale entries. */
+static uint64_t KernelHash()
+{
+  uint64_t h = 1469598103934665603ULL;
+  const unsigned char* p = (const unsigned char*) RayGPUKernelSpv;
+  for (size_t i = 0; i < RayGPUKernelSpvWords * 4; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+/* File layout: magic, format version, kernel hash, data size, then the
+ * driver's pipeline cache data (which starts with its own header). */
+static const char CACHE_MAGIC[8] = {'P', 'M', 'R', 'G', 'P', 'C', '0', '1'};
+
+static PathString CacheFile(const VkPhysicalDeviceProperties& props)
+{
+  if (CacheDisabled())
+    return {};
+  PathString dir = CacheDir();
+  if (dir.empty())
+    return {};
+  char name[64];
+  snprintf(name, sizeof(name), "raygpu-pipeline-%04x-%04x.bin",
+      (unsigned) props.vendorID, (unsigned) props.deviceID);
+#ifdef _WIN32
+  return dir + L"\\" + PathString(name, name + strlen(name));
+#else
+  return dir + "/" + name;
+#endif
+}
+
+std::vector<char> VulkanBackend::loadPipelineCache()
+{
+  std::vector<char> data;
+  const PathString path = CacheFile(m_props);
+  if (path.empty())
+    return data;
+  m_cache_state = "miss";
+  FILE* f = OpenFile(path, false);
+  if (!f)
+    return data;
+  char magic[8];
+  uint64_t hash = 0, size = 0;
+  bool ok = fread(magic, 1, 8, f) == 8 && !memcmp(magic, CACHE_MAGIC, 8) &&
+            fread(&hash, 8, 1, f) == 1 && hash == KernelHash() &&
+            fread(&size, 8, 1, f) == 1 && size >= 32 && size < (256u << 20);
+  if (ok) {
+    data.resize((size_t) size);
+    ok = fread(data.data(), 1, data.size(), f) == data.size();
+  }
+  fclose(f);
+  /* Check the driver header ourselves (VkPipelineCacheHeaderVersionOne):
+   * some drivers do not cope well with data from another driver version. */
+  if (ok) {
+    uint32_t hdr[4];
+    memcpy(hdr, data.data(), sizeof(hdr));
+    ok = hdr[0] >= 32 && hdr[1] == 1 /* VK_PIPELINE_CACHE_HEADER_VERSION_ONE */ &&
+         hdr[2] == m_props.vendorID && hdr[3] == m_props.deviceID &&
+         !memcmp(data.data() + 16, m_props.pipelineCacheUUID, VK_UUID_SIZE);
+  }
+  if (!ok) {
+    data.clear();
+    m_cache_state = "stale";
+  } else {
+    m_cache_state = "hit";
+  }
+  return data;
+}
+
+void VulkanBackend::savePipelineCache(VkPipelineCache cache, size_t loaded_bytes)
+{
+  const PathString path = CacheFile(m_props);
+  if (path.empty())
+    return;
+  size_t size = 0;
+  if (vk.vkGetPipelineCacheData(m_device, cache, &size, nullptr) != VK_SUCCESS ||
+      size < 32 || size == loaded_bytes)
+    return; /* nothing new to store */
+  std::vector<char> data(size);
+  if (vk.vkGetPipelineCacheData(m_device, cache, &size, data.data()) != VK_SUCCESS)
+    return;
+  data.resize(size);
+  /* write next to the target, then rename, so a crash or a second PyMOL
+   * never leaves a half written file behind */
+  const PathString tmp = path + PATH_LIT(".tmp");
+  FILE* f = OpenFile(tmp, true);
+  if (!f)
+    return;
+  const uint64_t hash = KernelHash(), n = size;
+  bool ok = fwrite(CACHE_MAGIC, 1, 8, f) == 8 && fwrite(&hash, 8, 1, f) == 1 &&
+            fwrite(&n, 8, 1, f) == 1 &&
+            fwrite(data.data(), 1, data.size(), f) == data.size();
+  ok = (fclose(f) == 0) && ok;
+#ifdef _WIN32
+  ok = ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+  if (!ok)
+    _wremove(tmp.c_str());
+#else
+  ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
+  if (!ok)
+    remove(tmp.c_str());
+#endif
+  if (ok && m_cache_state != "hit")
+    m_cache_state += ", saved";
 }
 
 void VulkanBackend::shutdown()
@@ -883,45 +1142,121 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
 } // namespace
 
 /*
- * The backend is released by ShutdownVulkanBackend, which RayGPU.cpp runs
- * from Python's exit hooks while the driver is still loaded. Releasing it
- * later, from a C++ static destructor, crashes on Windows at process exit
- * because the driver is already torn down by then.
+ * Setting up Vulkan (loader, instance, device, kernel pipeline) takes from a
+ * few hundred ms to seconds. StartVulkanBackendInit runs it on a background
+ * thread as soon as `ray_gpu` is turned on, so the first `ray` usually finds
+ * the GPU ready. GetVulkanBackend waits for that thread, or does the work
+ * itself if nothing started it.
+ *
+ * The state is never freed: a background init may still be running while
+ * the process exits, and its mutex must outlive it. The backend is released
+ * by ShutdownVulkanBackend, which RayGPU.cpp runs from Python's exit hooks,
+ * while the driver is still loaded. Releasing it later, from a C++ static
+ * destructor, crashes on Windows because the driver is already torn down.
  */
-static std::mutex& BackendMutex()
+namespace
 {
-  static std::mutex* m = new std::mutex; /* never freed, see above */
-  return *m;
-}
-static VulkanBackend* s_backend = nullptr;
-static bool s_tried = false;
-static std::string* s_init_error = nullptr;
+struct InitState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool started = false;
+  bool done = false;
+  bool background = false;
+  VulkanBackend* backend = nullptr;
+  std::string error;
+};
 
-Backend* GetVulkanBackend(std::string& error)
+InitState& State()
 {
-  std::lock_guard<std::mutex> lock(BackendMutex());
-  if (!s_tried) {
-    s_tried = true;
-    s_init_error = new std::string;
-    auto* b = new VulkanBackend;
-    if (b->init(*s_init_error))
-      s_backend = b;
-    else
-      delete b;
-  }
-  if (!s_backend)
-    error = s_init_error ? *s_init_error : "GPU backend was shut down";
-  return s_backend;
+  static InitState* s = new InitState;
+  return *s;
 }
+
+void RunInit()
+{
+  auto* b = new VulkanBackend;
+  std::string error;
+  const bool ok = b->init(error);
+  if (!ok) {
+    delete b;
+    b = nullptr;
+  }
+  InitState& st = State();
+  {
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.backend = b;
+    st.error = error;
+    st.done = true;
+  }
+  st.cv.notify_all();
+}
+
+} // namespace
 
 void ShutdownVulkanBackend()
 {
-  std::lock_guard<std::mutex> lock(BackendMutex());
-  s_tried = true;
-  delete s_backend;
-  s_backend = nullptr;
-  if (s_init_error)
-    *s_init_error = "GPU backend was shut down";
+  InitState& st = State();
+  std::unique_lock<std::mutex> lock(st.mutex);
+  if (!st.started)
+    return;
+  /* let a background init finish before releasing what it made */
+  st.cv.wait(lock, [&] { return st.done; });
+  if (const char* v = getenv("PYMOL_RAY_GPU_EXIT"))
+    if (!strcmp(v, "leak"))
+      return; /* debugging aid: leave the device to the OS */
+  delete st.backend;
+  st.backend = nullptr;
+  st.error = "GPU backend was shut down";
+}
+
+void StartVulkanBackendInit()
+{
+  if (const char* v = getenv("PYMOL_RAY_GPU_PREWARM"))
+    if (!strcmp(v, "0") || !strcmp(v, "off"))
+      return;
+  InitState& st = State();
+  {
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.started)
+      return;
+    st.started = true;
+    st.background = true;
+  }
+  try {
+    std::thread(RunInit).detach();
+  } catch (...) {
+    /* no thread: the first render will initialize */
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.started = false;
+    st.background = false;
+  }
+}
+
+Backend* GetVulkanBackend(std::string& error, double* waited_ms, bool* background)
+{
+  InitState& st = State();
+  const auto t0 = std::chrono::steady_clock::now();
+  bool run_here = false;
+  {
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.started) {
+      st.started = true;
+      run_here = true;
+    }
+  }
+  if (run_here)
+    RunInit();
+  std::unique_lock<std::mutex> lock(st.mutex);
+  st.cv.wait(lock, [&] { return st.done; });
+  if (waited_ms)
+    *waited_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+            .count();
+  if (background)
+    *background = st.background;
+  if (!st.backend)
+    error = st.error;
+  return st.backend;
 }
 
 } // namespace raygpu

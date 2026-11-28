@@ -51,6 +51,10 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args);
 /* Name of the GPU in use (empty if none was initialized). */
 std::string RayGPUDeviceName();
 
+/* Start GPU setup in the background, so the first GPU `ray` does not pay
+ * for it. Called when `ray_gpu` is turned on. Safe to call repeatedly. */
+void RayGPUPrewarm();
+
 namespace raygpu
 {
 
@@ -155,13 +159,22 @@ public:
   virtual bool render(const Frame& frame, std::string& error) = 0;
   /* One line about the last render (bands, submissions), for blather. */
   virtual std::string lastStats() const { return std::string(); }
+  /* One line about how long setting up the GPU took, for blather. */
+  virtual std::string initStats() const { return std::string(); }
 };
 
-/* Vulkan compute backend (also macOS through MoltenVK). nullptr if absent. */
-Backend* GetVulkanBackend(std::string& error);
+/* Vulkan compute backend (also macOS through MoltenVK). nullptr if absent.
+ * Waits for a background init started by StartVulkanBackendInit. Optional
+ * outputs: how long this call waited, and whether init ran in background. */
+Backend* GetVulkanBackend(std::string& error, double* waited_ms = nullptr,
+    bool* background = nullptr);
 
-/* Release the Vulkan device and instance. Later GetVulkanBackend calls
- * return nullptr. */
+/* Start setting up the Vulkan backend on a background thread (no-op when
+ * already started). PYMOL_RAY_GPU_PREWARM=0 turns this off. */
+void StartVulkanBackendInit();
+
+/* Release the Vulkan device and instance (waits for a running init). Later
+ * GetVulkanBackend calls return nullptr. */
 void ShutdownVulkanBackend();
 
 } // namespace raygpu

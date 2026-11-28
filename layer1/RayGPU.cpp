@@ -42,6 +42,8 @@ std::string RayGPUDeviceName()
   return {};
 }
 
+void RayGPUPrewarm() {}
+
 #else
 
 namespace raygpu
@@ -767,6 +769,12 @@ static void RegisterShutdown()
   }
 }
 
+void RayGPUPrewarm()
+{
+  RegisterShutdown();
+  raygpu::StartVulkanBackendInit();
+}
+
 bool RayGPURender(CRay* I, RayGPURenderArgs& args)
 {
   using namespace raygpu;
@@ -782,8 +790,10 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   std::string error;
+  double waited_ms = 0.0;
+  bool background = false;
   RegisterShutdown();
-  Backend* backend = GetVulkanBackend(error);
+  Backend* backend = GetVulkanBackend(error, &waited_ms, &background);
   if (!backend) {
     static bool warned = false;
     if (!warned) {
@@ -795,6 +805,17 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
     return false;
   }
   s_device_name = backend->deviceName();
+  {
+    static bool reported = false;
+    if (!reported) {
+      reported = true;
+      PRINTFB(G, FB_Ray, FB_Blather)
+        " Ray: GPU %s, %s, first render waited %.0f ms.\n",
+        backend->initStats().c_str(),
+        background ? "started in background" : "started by this render",
+        waited_ms ENDFB(G);
+    }
+  }
 
   const double t0 = UtilGetSeconds(G);
 

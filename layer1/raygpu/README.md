@@ -60,6 +60,29 @@ it hit, up to `ray_max_passes`), and the layers are blended byte by byte like
 the CPU does. Shadows loop over all lights, and transparent primitives cast
 partial shadows with `ray_transparency_shadows`.
 
+## Startup
+
+Setting up Vulkan (loading the driver, creating the instance and device, and
+building the kernel pipeline) takes from a few hundred ms to seconds. When
+`ray_gpu` is turned on, that setup starts on a background thread, so the
+first `ray` usually finds the GPU ready, for example when `ray_gpu` is set in
+`pymolrc` or before loading a structure. A `ray` that comes before the setup
+has finished waits for it. `PYMOL_RAY_GPU_PREWARM=0` turns the background
+setup off, and the first `ray` does it instead.
+
+The kernel pipeline is also saved to a pipeline cache file, so drivers that
+have no shader cache of their own do not compile the kernel again in the
+next session. The file is per GPU and is replaced when the kernel changes:
+
+* Windows: `%LOCALAPPDATA%\pymol\cache`
+* macOS: `~/Library/Caches/pymol`
+* Linux: `$XDG_CACHE_HOME/pymol` or `~/.cache/pymol`
+
+`PYMOL_RAY_GPU_PIPELINE_CACHE=0` turns the cache off, and any other value is
+used as the cache directory. `feedback enable, ray, blather` prints, once per
+session, how long each setup step took, whether the cache was used, and how
+long the first `ray` waited.
+
 ## Supported on the GPU
 
 * orthoscopic and perspective camera (`field_of_view`)
