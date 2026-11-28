@@ -157,3 +157,35 @@ class TestRayGpu(testing.PyMOLTestCase):
         cmd.set('ray_interior_color', 'red')
         cmd.clip('slab', 4)
         self._compare(count=0)
+
+    def _anti_on_cpu_vs_gpu(self):
+        # the same GPU trace, folded down by the CPU (PYMOL_RAY_GPU_ANTI=0)
+        # and by the GPU: integer math on both sides, so no pixel may differ
+        import os
+        cmd.set('ray_gpu', 1)
+        os.environ['PYMOL_RAY_GPU_ANTI'] = '0'
+        try:
+            cpu_fold = self.get_imagearray(width=W, height=H, ray=1)
+        finally:
+            del os.environ['PYMOL_RAY_GPU_ANTI']
+        gpu_fold = self.get_imagearray(width=W, height=H, ray=1)
+        cmd.set('ray_gpu', 0)
+        self.assertImageEqual(cpu_fold, gpu_fold, count=0)
+
+    def testAntialiasLevels(self):
+        self._scene('sticks')
+        cmd.set('ray_opaque_background', 0)  # transparent corners
+        for level in (2, 3, 4):
+            cmd.set('antialias', level)
+            self._compare()
+            self._anti_on_cpu_vs_gpu()
+
+    def testAntialiasTransparentOutline(self):
+        # ray_trace_mode raises the supersampling level by one
+        self._scene('surface')
+        cmd.set('transparency', 0.4)
+        for mode, level in ((0, 3), (1, 2), (3, 3)):
+            cmd.set('ray_trace_mode', mode)
+            cmd.set('antialias', level)
+            self._compare()
+            self._anti_on_cpu_vs_gpu()

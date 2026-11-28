@@ -39,11 +39,17 @@ struct RayGPURenderArgs {
   float fov = 0.0F;              /* perspective field of view (degrees) */
   unsigned int trace_word = 0;   /* packed ray_trace_color (outlines) */
   bool outline_done = false;     /* out: the GPU also ran the outline pass */
+  /* Final image, (width / mag - 2) * (height / mag - 2), when mag > 1. If
+   * set, the GPU also runs the antialias downsample into it. */
+  unsigned int* anti_image = nullptr;
+  bool anti_done = false;        /* out: anti_image holds the final image */
 };
 
 /*
  * Render on the GPU. Returns true when `args.image` holds the finished
- * (still supersampled) image. Returns false, without touching the image,
+ * (still supersampled) image, or, with `args.anti_done`, when
+ * `args.anti_image` holds the downsampled final image (`args.image` is then
+ * left as it was). Returns false, without touching the image,
  * when the scene or settings need the CPU tracer or no GPU is usable.
  */
 bool RayGPURender(CRay* I, RayGPURenderArgs& args);
@@ -144,6 +150,11 @@ struct Frame {
   bool outline_fog = false;     /* with the depth fill (step 3, three times) */
   unsigned int* image = nullptr;  /* output, width * height */
   size_t width = 0, height = 0;
+  /* antialias step (mag 2 to 4): fold the image down into anti_image,
+   * (width / anti_mag - 2) * (height / anti_mag - 2), and read back only
+   * that. 0 = no antialias step, read back `image`. */
+  int anti_mag = 0;
+  unsigned int* anti_image = nullptr;
 };
 
 class Backend
