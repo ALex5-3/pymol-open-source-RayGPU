@@ -157,6 +157,37 @@ struct TileOffset {
 [[vk::binding(15, 0)]] RWStructuredBuffer<uint>  edgeSamples;
 
 // ---------------------------------------------------------------------------
+// Specialization constants. The host builds one pipeline per kernel step,
+// and the tracing steps also per set of features the scene uses, so the
+// driver compiles each pipeline without the code it can never run. That
+// keeps register use (and spilling to scratch memory, slow on Intel GPUs)
+// down for simple scenes. With the defaults (step -1, all features) the
+// kernel is the generic one: the step comes from P.dims.z and every
+// feature is tested at run time, which gives the same images.
+
+// kernel step (P.dims.z values), -1 = read P.dims.z
+[[vk::constant_id(0)]] const int SC_STEP = -1;
+// FEAT_* bits of the features the tracing steps may meet
+[[vk::constant_id(1)]] const uint SC_FEATURES = 0xFFFFFFFFu;
+
+// bits 1 to 7: primitive types present (1 << PRIM_*)
+#define FEAT_TRANS     0x100u   // transparent primitives or vertices
+#define FEAT_INTERIOR  0x200u   // interior color (P.inter0.x)
+#define FEAT_TEXTURE   0x400u   // ray_texture on a primitive or the interior
+#define FEAT_LIGHTS    0x800u   // directional lights (n_basis > 2)
+#define FEAT_SHADOWS   0x1000u  // shadow rays (P.flags.x)
+#define FEAT_ORTHO     0x2000u  // orthoscopic camera
+#define FEAT_PERSP     0x4000u  // perspective camera
+#define FEAT_COLOR_FX  0x8000u  // chromadepth or ray_blend_colors
+
+bool feat(uint f) { return (SC_FEATURES & f) != 0u; }
+
+// type == t, for a type this pipeline may meet (constant false otherwise)
+bool is_type(uint type, uint t) { return feat(1u << t) && (type == t); }
+
+int kernel_step() { return (SC_STEP >= 0) ? SC_STEP : P.dims.z; }
+
+// ---------------------------------------------------------------------------
 // Small helpers that copy PyMOL's semantics
 
 float sqrt1(float x) { return (x > 0.0) ? sqrt(x) : 0.0; }
@@ -624,40 +655,41 @@ bool intersect_prim(GPrim pr, float3 base, bool primary, float fudge0, float fud
   uint type = pr.d.x;
   float radius = pr.a.w;
 
-  if (type == PRIM_TRIANGLE || type == PRIM_CHARACTER) {
+  if (is_type(type, PRIM_TRIANGLE) || is_type(type, PRIM_CHARACTER)) {
     if (primary && pr.d.z != 0u)
       return false;            // back face culled (primary rays only)
     if (pr.c.w == 0.0)
       return false;            // degenerate in projection
-    float tvec0 = base.x - pr.a.x;
-    float tvec1 = base.y - pr.a.y;
+    precise float tvec0 = base.x - pr.a.x;
+    precise float tvec1 = base.y - pr.a.y;
     float invdet = pr.b.w;
-    float t1 = (tvec0 * pr.c.y - tvec1 * pr.c.x) * invdet;
-    float t2 = -(tvec0 * pr.b.y - tvec1 * pr.b.x) * invdet;
+    precise float t1 = (tvec0 * pr.c.y - tvec1 * pr.c.x) * invdet;
+    precise float t2 = -(tvec0 * pr.b.y - tvec1 * pr.b.x) * invdet;
     if ((t1 < fudge0) || (t2 < fudge0) || (t1 > fudge1) || ((t1 + t2) > fudge1))
       return false;
-    dist = base.z - (t1 * pr.b.z) - (t2 * pr.c.z) - pr.a.z;
+    precise float pdist = base.z - (t1 * pr.b.z) - (t2 * pr.c.z) - pr.a.z;
+    dist = pdist;
     tri1 = t1;
     tri2 = t2;
     return true;
   }
 
-  if (type == PRIM_ELLIPSOID)
+  if (is_type(type, PRIM_ELLIPSOID))
     return intersect_ellipsoid_z(pr, base, primary, dist);
 
   float3 center = pr.a.xyz;
   float r2 = radius * radius;
   float asum = 0.0;
 
-  if (type == PRIM_CYLINDER) {
+  if (is_type(type, PRIM_CYLINDER)) {
     if (!zline_to_sphere_capped(base, pr.a.xyz, pr.b.xyz, radius, pr.b.w,
                                 pr.c.xy, int(pr.c.z), int(pr.c.w), center, asum))
       return false;
-  } else if (type == PRIM_SAUSAGE) {
+  } else if (is_type(type, PRIM_SAUSAGE)) {
     if (!zline_to_sphere(base, pr.a.xyz, pr.b.xyz, radius, pr.b.w, pr.c.xy,
                          center, asum))
       return false;
-  } else if (type == PRIM_CONE) {
+  } else if (is_type(type, PRIM_CONE)) {
     // shadow rays treat both cone ends as flat caps (BasisHitShadow)
     int cap1 = primary ? int(pr.c.z) : CAP_FLAT;
     int cap2 = primary ? int(pr.c.w) : CAP_FLAT;
@@ -858,7 +890,7 @@ bool intersect_prim_ray(GPrim pr, float3 base, float3 ray, float fudge0, float f
   uint type = pr.d.x;
   float radius = pr.a.w;
 
-  if (type == PRIM_TRIANGLE || type == PRIM_CHARACTER) {
+  if (is_type(type, PRIM_TRIANGLE) || is_type(type, PRIM_CHARACTER)) {
     float3 d10 = pr.b.xyz;
     float3 d20 = pr.c.xyz;
     float3 pvec = cross(ray, d20);
@@ -880,7 +912,7 @@ bool intersect_prim_ray(GPrim pr, float3 base, float3 ray, float fudge0, float f
     return true;
   }
 
-  if (type == PRIM_ELLIPSOID) {
+  if (is_type(type, PRIM_ELLIPSOID)) {
     float r2e = radius * radius;
     float bound;
     if (!line_clip_point(base, ray, pr.a.xyz, radius, r2e, bound))
@@ -892,16 +924,16 @@ bool intersect_prim_ray(GPrim pr, float3 base, float3 ray, float fudge0, float f
 
   float3 center = pr.a.xyz;
   float asum = 0.0;
-  if (type == PRIM_CYLINDER) {
+  if (is_type(type, PRIM_CYLINDER)) {
     if (!line_to_sphere_capped(base, ray, pr.a.xyz, pr.b.xyz, radius, pr.b.w,
                                int(pr.c.z), int(pr.c.w), center, asum))
       return false;
-  } else if (type == PRIM_SAUSAGE) {
+  } else if (is_type(type, PRIM_SAUSAGE)) {
     if (!line_to_sphere(base, ray, pr.a.xyz, pr.b.xyz, radius, pr.b.w, center, asum))
       return false;
   }
   float r2 = radius * radius;
-  if (type == PRIM_CONE) {
+  if (is_type(type, PRIM_CONE)) {
     if (!cone_line_to_sphere_capped(base, ray, pr.a.xyz, pr.b.xyz, radius, pr.c.x,
                                     pr.b.w, int(pr.c.z), int(pr.c.w), center, asum,
                                     radius, r2))
@@ -974,7 +1006,7 @@ float ray_box(float3 base, float3 inv, float3 bmin, float3 bmax, float tmax)
   return (tn <= tf) ? tn : FLT_BIG;
 }
 
-float prim_trans(GPrim pr) { return asfloat(pr.d.w); }
+float prim_trans(GPrim pr) { return feat(FEAT_TRANS) ? asfloat(pr.d.w) : 0.0; }
 
 // Primary hit filter shared by both cameras (BasisHitOrthoscopic and
 // BasisHitPerspective): skips the last two primitives hit by this ray, fully
@@ -988,7 +1020,7 @@ bool primary_skip(GPrim pr, int except1, int except2)
 
 bool sausage_excluded(GPrim pr, float dist, float excl_trans)
 {
-  return (excl_trans != 0.0) && (pr.d.x == PRIM_SAUSAGE) &&
+  return (excl_trans != 0.0) && is_type(pr.d.x, PRIM_SAUSAGE) &&
          (prim_trans(pr) > 0.0) && (dist < excl_trans);
 }
 
@@ -1010,7 +1042,8 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
 
   float back = P.clip.y;
   // BasisHitOrthoscopic accepts ellipsoid hits from dist 0 on, not from front
-  float node_front = (P.flags2.y != 0) ? min(front, 0.0) : front;
+  float node_front = (feat(1u << PRIM_ELLIPSOID) && (P.flags2.y != 0)) ? min(front, 0.0)
+                                                                       : front;
 
   // The BVH builder limits depth to 48, so the stack never exceeds 49.
   uint stack[64];
@@ -1054,7 +1087,7 @@ Hit trace_primary_ortho(float3 base, float front, int except1, int except2,
         continue;
       if (!(dist < h.dist))
         continue;
-      float lo = (pr.d.x == PRIM_ELLIPSOID) ? 0.0 : front;
+      float lo = is_type(pr.d.x, PRIM_ELLIPSOID) ? 0.0 : front;
       if ((dist >= lo) && (dist <= back)) {
         if (!sausage_excluded(pr, dist, excl_trans)) {
           h.index = int(first + k);
@@ -1245,7 +1278,7 @@ float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
       if (pr.d.y == exclude)
         continue;
       // labels cast shadows only with label_shadow_mode bit 2
-      if (pr.d.x == PRIM_CHARACTER && (P.words.z & 2u) == 0u)
+      if (is_type(pr.d.x, PRIM_CHARACTER) && (P.words.z & 2u) == 0u)
         continue;
       float ptrans = prim_trans(pr);
       float dist, t1, t2, hr2;
@@ -1255,11 +1288,11 @@ float trace_shadow(float3 base, uint exclude, uint node0, uint prim0)
       if (!(dist > -kR_SMALL4))
         continue;
       float trans = 0.0;
-      if (pr.d.x == PRIM_CHARACTER) {
+      if (is_type(pr.d.x, PRIM_CHARACTER)) {
         float3 rgb;
         trans = glyph_lookup(shades[pr.d.y], glyph_coord(shades[pr.d.y], t1, t2), rgb);
       } else if (ptrans != 0.0) {
-        if (pr.d.x == PRIM_TRIANGLE) {
+        if (is_type(pr.d.x, PRIM_TRIANGLE)) {
           GShade s = shades[pr.d.y];
           trans = (s.n1.w * t1) + (s.n2.w * t2) + (s.n0.w * (1.0 - (t1 + t2)));
         } else {
@@ -1381,6 +1414,8 @@ float rand01(inout uint state)
 
 float3 apply_texture(int mode, float3 sn, float3 impact, uint seed)
 {
+  if (!feat(FEAT_TEXTURE))
+    return sn;
   float3 tp = P.wobble.xyz;
   if (mode == 1) {
     // scatter3f: random noise (the CPU uses rand(), so it never repeats)
@@ -1488,7 +1523,7 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
   bool two_sided = (P.flags.y != 0);
   float front = P.clip.x;
   float inv_trans_cont = P.trans0.y;
-  bool is_label = (type == PRIM_CHARACTER);
+  bool is_label = is_type(type, PRIM_CHARACTER);
 
   trans = prim_trans(pr);
   if ((trans != 0.0) && (P.flags4.w != 0))
@@ -1498,9 +1533,10 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
   int interior_wobble = (P.inter0.w >= 0) ? P.inter0.w : wobble;
   // where an interior hit sits: the front plane point of this ray
   float3 front_point = persp ? base : float3(base.x, base.y, base.z - front);
-  bool interior = h.interior;
+  bool interior = feat(FEAT_INTERIOR) && h.interior;
 
-  impact = base + ray * h.dist;
+  precise float3 pimpact = base + ray * h.dist;
+  impact = pimpact;
   if (!persp)
     impact = float3(base.x, base.y, base.z - h.dist);
   float3 fc;
@@ -1514,11 +1550,13 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
     dotgle = persp ? -dot(ray, sn) : sn.z;
     fc = interior_fc(s);
   } else {
-  if (type == PRIM_TRIANGLE) {
+  if (is_type(type, PRIM_TRIANGLE)) {
     float w2 = 1.0 - (h.tri1 + h.tri2);
     fc = (s.c2.xyz * h.tri1) + (s.c3.xyz * h.tri2) + (s.c1.xyz * w2);
-    trans = (s.n1.w * h.tri1) + (s.n2.w * h.tri2) + (s.n0.w * w2);
-    trans = pow(trans, inv_trans_cont);
+    if (feat(FEAT_TRANS)) {
+      trans = (s.n1.w * h.tri1) + (s.n2.w * h.tri2) + (s.n0.w * w2);
+      trans = pow(trans, inv_trans_cont);
+    }
     sn = s.n1.xyz * h.tri1;
     sn = s.n2.xyz * h.tri2 + sn;
     sn = s.n0.xyz * w2 + sn;
@@ -1532,7 +1570,7 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
     if (wobble != 0)
       sn = apply_texture(wobble, sn, impact, seed);
     flat_dotgle = persp ? -dot(ray, s.nf.xyz) : s.nf.z;
-  } else if (type == PRIM_CHARACTER) {
+  } else if (is_label) {
     // no ray_improve_shadows projection, and the flat test is the
     // orthoscopic one even with perspective
     float w2 = 1.0 - (h.tri1 + h.tri2);
@@ -1545,13 +1583,13 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
       sn = apply_texture(wobble, sn, impact, seed);
     flat_dotgle = s.nf.z;
   } else {
-    if (type == PRIM_ELLIPSOID)
+    if (is_type(type, PRIM_ELLIPSOID))
       sn = ellipsoid_normal(pr, impact, h.sph);
     else
       sn = normalize_safe(impact - h.sph);
     if (wobble != 0)
       sn = apply_texture(wobble, sn, impact, seed);
-    if (type == PRIM_SPHERE || type == PRIM_ELLIPSOID)
+    if (type == PRIM_SPHERE || is_type(type, PRIM_ELLIPSOID))
       fc = s.c1.xyz;
     else
       fc = (s.c1.xyz * (1.0 - h.tri1)) + (s.c2.xyz * h.tri1);
@@ -1577,7 +1615,7 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
 
   // RayReflectAndTexture: dotgle = dot(dir, normal); the tracer negates it
   dotgle = persp ? -dot(ray, sn) : sn.z;
-  if ((flat_dotgle < 0.0) && !two_sided && (P.inter0.x != 0) &&
+  if (feat(FEAT_INTERIOR) && (flat_dotgle < 0.0) && !two_sided && (P.inter0.x != 0) &&
       (P.inter0.y != 2)) {
     // looking at a back face: color it as the interior, on the front plane
     interior = true;
@@ -1617,7 +1655,7 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
     excess = pow(sn.z, P.shade2.w) * P.shade2.z;
 
   float lit = 1.0;
-  if (n_basis < 3) {
+  if (!feat(FEAT_LIGHTS) || n_basis < 3) {
     reflect_cmp = direct_cmp;
   } else {
     int n_lights = P.flags3.z;
@@ -1625,7 +1663,7 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
       GLight L = lights[li];
       lit = 1.0;
       // labels receive shadows only with label_shadow_mode bit 1
-      if (P.flags.x != 0 && L.off.z != 0u && (!is_label || (P.words.z & 1u) != 0u) &&
+      if (feat(FEAT_SHADOWS) && P.flags.x != 0 && L.off.z != 0u && (!is_label || (P.words.z & 1u) != 0u) &&
           (!interior || P.inter0.z != 0)) {
         float3 sbase = mul_light(L, impact);
         sbase.z -= P.fudge.z;
@@ -1662,7 +1700,7 @@ float4 shade_hit(inout Hit h, float3 base, float3 ray, bool persp, int pass,
     }
   }
 
-  if ((n_basis >= 3) && (P.inter1.y > 0)) {
+  if (feat(FEAT_COLOR_FX) && feat(FEAT_LIGHTS) && (n_basis >= 3) && (P.inter1.y > 0)) {
     // chromadepth: color by depth, from blue (far) to red (near); like the
     // CPU, only for lit primitives with at least one light
     float d = -(impact.z + front) / (P.clip.y - front);
@@ -1789,6 +1827,23 @@ uint blend_colors(uint w)
   return (w & 0xFF000000u) | (cc.z << 16) | (cc.y << 8) | cc.x;
 }
 
+// Unfused vector ops. Without 'precise' the compiler may fuse a multiply
+// and an add into one FMA, and whether it does depends on the code around
+// it, so the specialized pipelines could round differently from the
+// generic kernel. (Kept in small functions: 'precise' also covers every
+// value it depends on in the same function.)
+float3 add_precise(float3 a, float3 b)
+{
+  precise float3 r = a + b;
+  return r;
+}
+
+float3 mul_precise(float3 a, float b)
+{
+  precise float3 r = a * b;
+  return r;
+}
+
 // Trace and shade one sample, following primary rays through transparent
 // surfaces like the RayTraceThread pass loop. Returns the packed pixel.
 // 'missWord' is what a miss produces (background for the main pass, 0 for
@@ -1800,13 +1855,13 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
   if (max_pass < 1)
     return missWord;
 
-  bool persp = (P.flags3.x != 0);
+  bool persp = feat(FEAT_ORTHO) ? (feat(FEAT_PERSP) && (P.flags3.x != 0)) : true;
   bool opaque = (P.flags.z != 0);
   bool fog_flag = (P.flags.w != 0);
   bool trans_cont_flag = (P.flags4.w != 0);
   float trans_cont = P.trans0.x;
   float front = P.clip.x;
-  bool check_interior = (P.inter0.x != 0);
+  bool check_interior = feat(FEAT_INTERIOR) && (P.inter0.x != 0);
 
   float3 base;
   float3 ray;
@@ -1834,7 +1889,7 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     Hit h;
     if (persp) {
       if (pass > 0)
-        base = nudge + base;
+        base = add_precise(nudge, base);
       float back_dist = -(P.clip.y + base.z) / ray.z;
       h = trace_primary_persp(base, ray, back_dist, except1, except2, excl_trans,
                               check_interior && (pass == 0));
@@ -1845,7 +1900,7 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     bool hit = (h.index >= 0);
     // BasisHitPerspective reports an interior hit without a hit index, so
     // the CPU stops after shading it
-    bool persp_interior = persp && h.interior;
+    bool persp_interior = persp && feat(FEAT_INTERIOR) && h.interior;
     bool pixel_flag = false;
     float4 outc = float4(0.0, 0.0, 0.0, 0.0);
     float trans = 0.0;
@@ -1877,7 +1932,7 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     if (pixel_flag)
       pixel = pack_rgba(outc, opaque);
 
-    bool label_hit = hit && (camPrims[h.index].d.x == PRIM_CHARACTER);
+    bool label_hit = hit && is_type(camPrims[h.index].d.x, PRIM_CHARACTER);
 
     if ((pass > 0) && (persist < 1.0)) {
       float mix_in;
@@ -1904,9 +1959,13 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
 
     if (!hit)
       break;
+    // without transparency (labels are partly transparent too) every hit
+    // is opaque, so persist drops to 0 below and the loop ends here
+    if (!feat(FEAT_TRANS) && !feat(1u << PRIM_CHARACTER))
+      break;
 
     GPrim pr = camPrims[h.index];
-    if (pr.d.x == PRIM_SAUSAGE) {
+    if (is_type(pr.d.x, PRIM_SAUSAGE)) {
       // carry the ray through the stick
       if (persp)
         excl_trans = (2.0 * sn.z * pr.a.w / ray.z);
@@ -1926,12 +1985,12 @@ uint shade_sample(float bx, float by, uint missWord, out float depthOut)
     }
 
     if (persp)
-      nudge = ray * (label_hit ? h.dist : (h.dist + 0.00001));
+      nudge = mul_precise(ray, label_hit ? h.dist : (h.dist + 0.00001));
     last_pixel = pixel;
     except2 = except1;
     except1 = int(pr.d.y);
   }
-  if (P.inter1.z != 0)
+  if (feat(FEAT_COLOR_FX) && (P.inter1.z != 0))
     pixel = blend_colors(pixel);
   return pixel;
 }
@@ -2297,7 +2356,7 @@ void edge_list_step(uint3 tid)
 {
   uint i = (tid.x >> 3u) * 64u + tid.y * 8u + (tid.x & 7u);
   uint n = edgeList[0];
-  if (P.dims.z == 7) {
+  if (kernel_step() == 7) {
     if (i == 0u) {
       edgeList[1] = (4u * n + 63u) / 64u;
       edgeList[2] = 1u;
@@ -2308,7 +2367,7 @@ void edge_list_step(uint3 tid)
     }
     return;
   }
-  if (P.dims.z == 8) {
+  if (kernel_step() == 8) {
     if (i >= 4u * n)
       return;
     int idx = int(edgeList[8u + (i >> 2u)]);
@@ -2334,11 +2393,12 @@ void main(uint3 tid : SV_DispatchThreadID)
   int height = P.dims.y;
   int x = int(tid.x) + tile.origin.x;
   int y = int(tid.y) + tile.origin.y;
-  if (P.dims.z == 5) {
+  int step = kernel_step();
+  if (step == 5) {
     antialias(x, y, tile.origin.z);
     return;
   }
-  if (P.dims.z >= 7) {
+  if (step >= 7) {
     edge_list_step(tid);
     return;
   }
@@ -2346,15 +2406,15 @@ void main(uint3 tid : SV_DispatchThreadID)
     return;
 
   int idx = y * width + x;
-  if (P.dims.z == 2) {
+  if (step == 2) {
     outline_delta(x, y, width, height);
     return;
   }
-  if (P.dims.z == 3) {
+  if (step == 3) {
     outline_fill(x, y, width, height);
     return;
   }
-  if (P.dims.z == 4) {
+  if (step == 4) {
     outline_draw(x, y, width, height);
     return;
   }
@@ -2363,7 +2423,7 @@ void main(uint3 tid : SV_DispatchThreadID)
   float px = ((float(x) + 0.5 + P.clip.z) * P.view.z) + P.view.x;
   float py = ((float(y) + 0.5 + P.clip.z) * P.view.w) + P.view.y;
 
-  if (P.dims.z == 0) {
+  if (step == 0) {
     // pass 1: one sample per pixel
     float d = 0.0;
     uint word = P.words.x;
@@ -2381,7 +2441,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     return;
   if (!find_edge(idx, width, P.flags2.w, P.words.x))
     return;
-  if (P.dims.z == 6) {
+  if (step == 6) {
     // edge list: record the pixel, the samples run in steps 7 and 8
     uint slot;
     InterlockedAdd(edgeList[0], 1u, slot);

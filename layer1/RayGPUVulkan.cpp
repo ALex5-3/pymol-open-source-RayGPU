@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -60,6 +61,8 @@ struct VkApi {
   VKFN(vkEnumerateDeviceExtensionProperties);
   VKFN(vkCreateDevice);
   VKFN(vkGetDeviceProcAddr);
+  VKFN(vkGetPipelineExecutablePropertiesKHR);
+  VKFN(vkGetPipelineExecutableStatisticsKHR);
   VKFN(vkDestroyDevice);
   VKFN(vkGetDeviceQueue);
   VKFN(vkCreateBuffer);
@@ -154,6 +157,72 @@ enum Step {
   S_COUNT
 };
 
+/* Steps that trace rays, and so depend on the frame's features. */
+static bool StepUsesFeatures(int step)
+{
+  return step == S_TRACE || step == S_EDGE || step == S_EDGE_SAMPLE;
+}
+
+/* PYMOL_RAY_GPU_SPECIALIZE=0: one generic pipeline for every step, as
+ * before the kernel was specialized (for comparing the two). */
+/* Marks every float add, subtract, multiply and dot product of a SPIR-V
+ * module NoContraction, so the driver fuses none of them into FMAs. With
+ * one pipeline per step and feature set, each smaller pipeline could
+ * otherwise fuse (and so round) in other places than the generic kernel,
+ * which changes a few pixels between them. The CPU tracer does not fuse
+ * either. Returns false (and leaves `out` empty) for malformed input. */
+static bool SpirvNoContraction(const uint32_t* words, size_t n, std::vector<uint32_t>& out)
+{
+  std::vector<uint32_t> results;
+  std::vector<bool> have;
+  size_t end_of_decorations = 0;
+  for (size_t i = 5; i < n;) {
+    const uint32_t len = words[i] >> 16, op = words[i] & 0xFFFFu;
+    if (len == 0 || i + len > n)
+      return false;
+    if (op == 71 || op == 72) { /* OpDecorate, OpMemberDecorate */
+      end_of_decorations = i + len;
+      if (op == 71 && len >= 3 && words[i + 2] == 42) { /* NoContraction */
+        if (have.size() <= words[i + 1])
+          have.resize(words[i + 1] + 1);
+        have[words[i + 1]] = true;
+      }
+    } else if (op == 129 || op == 131 || op == 133 || (op >= 142 && op <= 146) ||
+               op == 148) { /* FAdd FSub FMul *Times* Dot */
+      if (len >= 3)
+        results.push_back(words[i + 2]);
+    }
+    i += len;
+  }
+  if (!end_of_decorations)
+    return false;
+  out.assign(words, words + end_of_decorations);
+  for (uint32_t r : results) {
+    if (r < have.size() && have[r])
+      continue;
+    out.push_back((3u << 16) | 71u);
+    out.push_back(r);
+    out.push_back(42u);
+  }
+  out.insert(out.end(), words + end_of_decorations, words + n);
+  return true;
+}
+
+/* PYMOL_RAY_GPU_PIPELINE_STATS=1: print the driver's statistics of every
+ * pipeline built (registers, spills, ...), where the driver offers them
+ * (VK_KHR_pipeline_executable_properties). For tuning the kernel. */
+static bool PipelineStatsWanted()
+{
+  const char* env = getenv("PYMOL_RAY_GPU_PIPELINE_STATS");
+  return env && env[0] == '1';
+}
+
+static bool Specialize()
+{
+  const char* env = getenv("PYMOL_RAY_GPU_SPECIALIZE");
+  return !(env && env[0] == '0');
+}
+
 class VulkanBackend : public Backend
 {
 public:
@@ -169,6 +238,7 @@ public:
 private:
   bool loadLoader(std::string& error);
   bool createPipeline(std::string& error);
+  VkPipeline getPipeline(int step, uint32_t features, std::string& error);
   std::vector<char> loadPipelineCache();
   void savePipelineCache(VkPipelineCache cache, size_t loaded_bytes);
   int findMemoryType(uint32_t bits, VkMemoryPropertyFlags want) const;
@@ -191,7 +261,17 @@ private:
   VkShaderModule m_shader = VK_NULL_HANDLE;
   VkDescriptorSetLayout m_dsl = VK_NULL_HANDLE;
   VkPipelineLayout m_layout = VK_NULL_HANDLE;
-  VkPipeline m_pipeline = VK_NULL_HANDLE;
+  /* One pipeline per kernel step and, for the tracing steps, per set of
+   * features (Frame::features), built when first needed and kept. Key:
+   * (step + 1) << 32 | features; step -1 = the generic kernel. */
+  std::map<uint64_t, VkPipeline> m_pipelines;
+  VkPipelineCache m_cache = VK_NULL_HANDLE;
+  size_t m_cache_bytes = 0; /* size of the data the cache file last held */
+  int m_new_pipelines = 0;  /* built by the current render */
+  double m_pipeline_ms = 0; /* and how long that took */
+  bool m_pipeline_stats = false; /* PYMOL_RAY_GPU_PIPELINE_STATS=1 */
+  bool m_no_fma = false;         /* kernel built without FMA fusion */
+  void printPipelineStats(VkPipeline pipe, int step, uint32_t features);
   VkDescriptorPool m_pool = VK_NULL_HANDLE;
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
   VkFence m_fence = VK_NULL_HANDLE;
@@ -416,10 +496,19 @@ bool VulkanBackend::init(std::string& error)
     vk.vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> props(n);
     vk.vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &n, props.data());
-    for (auto& p : props)
+    for (auto& p : props) {
       if (!strcmp(p.extensionName, "VK_KHR_portability_subset"))
         dev_ext.push_back("VK_KHR_portability_subset");
+      if (PipelineStatsWanted() &&
+          !strcmp(p.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        dev_ext.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        m_pipeline_stats = true;
+      }
+    }
   }
+  VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexf{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+  pexf.pipelineExecutableInfo = VK_TRUE;
   float prio = 1.0F;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
   qci.queueFamilyIndex = m_queue_family;
@@ -430,9 +519,17 @@ bool VulkanBackend::init(std::string& error)
   dci.pQueueCreateInfos = &qci;
   dci.enabledExtensionCount = (uint32_t) dev_ext.size();
   dci.ppEnabledExtensionNames = dev_ext.data();
+  if (m_pipeline_stats)
+    dci.pNext = &pexf;
   VKCHECK(vk.vkCreateDevice(m_phys, &dci, nullptr, &m_device), "vkCreateDevice");
 
 #define LOADD(name) vk.name = (PFN_##name) vk.vkGetDeviceProcAddr(m_device, #name)
+  if (m_pipeline_stats) {
+    LOADD(vkGetPipelineExecutablePropertiesKHR);
+    LOADD(vkGetPipelineExecutableStatisticsKHR);
+    m_pipeline_stats = vk.vkGetPipelineExecutablePropertiesKHR &&
+                       vk.vkGetPipelineExecutableStatisticsKHR;
+  }
   LOADD(vkDestroyDevice);
   LOADD(vkGetDeviceQueue);
   LOADD(vkCreateBuffer);
@@ -525,6 +622,20 @@ bool VulkanBackend::createPipeline(std::string& error)
   VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   smci.codeSize = RayGPUKernelSpvWords * 4;
   smci.pCode = RayGPUKernelSpv;
+  /* No FMA fusion (see SpirvNoContraction). Timed on an RTX 4070 Ti and
+   * an Intel UHD 770: same speed either way, and closer to the CPU image.
+   * PYMOL_RAY_GPU_NO_FMA=0 lets the driver fuse again. */
+  {
+    const char* env = getenv("PYMOL_RAY_GPU_NO_FMA");
+    m_no_fma = !(env && env[0] == '0');
+  }
+  std::vector<uint32_t> nc_spv;
+  if (m_no_fma && SpirvNoContraction((const uint32_t*) smci.pCode, smci.codeSize / 4, nc_spv)) {
+    smci.codeSize = nc_spv.size() * 4;
+    smci.pCode = nc_spv.data();
+  } else {
+    m_no_fma = false;
+  }
   VKCHECK(vk.vkCreateShaderModule(m_device, &smci, nullptr, &m_shader),
       "vkCreateShaderModule");
 
@@ -553,31 +664,136 @@ bool VulkanBackend::createPipeline(std::string& error)
   VKCHECK(vk.vkCreatePipelineLayout(m_device, &plci, nullptr, &m_layout),
       "vkCreatePipelineLayout");
 
+  /* A pipeline cache saved by an earlier session lets drivers without their
+   * own shader cache skip compiling the kernel. It stays open, and is saved
+   * again whenever a render had to build new pipelines. */
+  const std::vector<char> cached = loadPipelineCache();
+  VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  pcci.initialDataSize = cached.size();
+  pcci.pInitialData = cached.empty() ? nullptr : cached.data();
+  m_cache_bytes = cached.size();
+  if (vk.vkCreatePipelineCache(m_device, &pcci, nullptr, &m_cache) != VK_SUCCESS) {
+    m_cache = VK_NULL_HANDLE;
+    m_cache_state = "unavailable";
+  }
+
+  /* Build what a first render most likely needs while we are (usually) on
+   * the background init thread: the image space steps, and the tracing
+   * steps for the features of a default scene (orthoscopic camera, lights
+   * with shadows, spheres, sticks and cartoon). Other feature sets are
+   * built by the first render that needs them. */
+  if (Specialize()) {
+    const uint32_t common = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) |
+                            FEAT_LIGHTS | FEAT_SHADOWS | FEAT_ORTHO;
+    for (int st = 0; st < S_COUNT; ++st)
+      if (st != S_EDGE && /* only without the edge work list */
+          !getPipeline(st, StepUsesFeatures(st) ? common : 0u, error))
+        return false;
+  } else if (!getPipeline(-1, 0xFFFFFFFFu, error)) {
+    return false;
+  }
+  if (m_cache) {
+    savePipelineCache(m_cache, m_cache_bytes);
+  }
+  return true;
+}
+
+/* The pipeline of kernel step `step` (-1: the generic kernel) for frames
+ * with `features`, built on first use. */
+VkPipeline VulkanBackend::getPipeline(int step, uint32_t features, std::string& error)
+{
+  if (step < 0)
+    features = 0xFFFFFFFFu;
+  else if (!StepUsesFeatures(step))
+    features = 0u;
+  const uint64_t key = ((uint64_t) (step + 1) << 32) | features;
+  auto it = m_pipelines.find(key);
+  if (it != m_pipelines.end())
+    return it->second;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const int32_t sc_step = step;
+  const uint32_t sc_features = features;
+  struct {
+    int32_t step;
+    uint32_t features;
+  } sc_data = {sc_step, sc_features};
+  const VkSpecializationMapEntry entries[2] = {
+      {0, 0, sizeof(int32_t)},
+      {1, sizeof(int32_t), sizeof(uint32_t)},
+  };
+  VkSpecializationInfo si{};
+  si.mapEntryCount = 2;
+  si.pMapEntries = entries;
+  si.dataSize = sizeof(sc_data);
+  si.pData = &sc_data;
+
   VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
   cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   cpci.stage.module = m_shader;
   cpci.stage.pName = "main";
+  cpci.stage.pSpecializationInfo = &si;
   cpci.layout = m_layout;
-  /* A pipeline cache saved by an earlier session lets drivers without their
-   * own shader cache skip compiling the kernel. */
-  const std::vector<char> cached = loadPipelineCache();
-  VkPipelineCache cache = VK_NULL_HANDLE;
-  VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-  pcci.initialDataSize = cached.size();
-  pcci.pInitialData = cached.empty() ? nullptr : cached.data();
-  if (vk.vkCreatePipelineCache(m_device, &pcci, nullptr, &cache) != VK_SUCCESS) {
-    cache = VK_NULL_HANDLE;
-    m_cache_state = "unavailable";
+  if (m_pipeline_stats)
+    cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+  VkPipeline pipe = VK_NULL_HANDLE;
+  const VkResult r = vk.vkCreateComputePipelines(m_device, m_cache, 1, &cpci, nullptr, &pipe);
+  if (r != VK_SUCCESS) {
+    error = "vkCreateComputePipelines failed (VkResult " + std::to_string(r) + ")";
+    return VK_NULL_HANDLE;
   }
-  const VkResult r = vk.vkCreateComputePipelines(
-      m_device, cache, 1, &cpci, nullptr, &m_pipeline);
-  if (r == VK_SUCCESS && cache)
-    savePipelineCache(cache, cached.size());
-  if (cache)
-    vk.vkDestroyPipelineCache(m_device, cache, nullptr);
-  VKCHECK(r, "vkCreateComputePipelines");
-  return true;
+  m_pipelines[key] = pipe;
+  if (m_pipeline_stats)
+    printPipelineStats(pipe, step, features);
+  ++m_new_pipelines;
+  m_pipeline_ms += std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  return pipe;
+}
+
+void VulkanBackend::printPipelineStats(VkPipeline pipe, int step, uint32_t features)
+{
+  VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+  pi.pipeline = pipe;
+  uint32_t n = 0;
+  vk.vkGetPipelineExecutablePropertiesKHR(m_device, &pi, &n, nullptr);
+  std::vector<VkPipelineExecutablePropertiesKHR> props(n);
+  for (auto& p : props)
+    p.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+  vk.vkGetPipelineExecutablePropertiesKHR(m_device, &pi, &n, props.data());
+  for (uint32_t e = 0; e < n; ++e) {
+    VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+    ei.pipeline = pipe;
+    ei.executableIndex = e;
+    uint32_t ns = 0;
+    vk.vkGetPipelineExecutableStatisticsKHR(m_device, &ei, &ns, nullptr);
+    std::vector<VkPipelineExecutableStatisticKHR> st(ns);
+    for (auto& x : st)
+      x.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+    vk.vkGetPipelineExecutableStatisticsKHR(m_device, &ei, &ns, st.data());
+    std::string line;
+    for (auto& x : st) {
+      char v[64];
+      switch (x.format) {
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+        snprintf(v, sizeof(v), "%u", (unsigned) x.value.b32);
+        break;
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+        snprintf(v, sizeof(v), "%lld", (long long) x.value.i64);
+        break;
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+        snprintf(v, sizeof(v), "%llu", (unsigned long long) x.value.u64);
+        break;
+      default:
+        snprintf(v, sizeof(v), "%g", x.value.f64);
+      }
+      line += std::string(x.name) + "=" + v + "; ";
+    }
+    fprintf(stderr, "RAYGPU-PIPESTATS step %d features %04x exe %u (%s): %s\n", step,
+        features & 0xFFFFu, e, props[e].name, line.c_str());
+  }
+  fflush(stderr);
 }
 
 /* ---- pipeline cache on disk ------------------------------------------ */
@@ -769,7 +985,9 @@ void VulkanBackend::savePipelineCache(VkPipelineCache cache, size_t loaded_bytes
   if (!ok)
     remove(tmp.c_str());
 #endif
-  if (ok && m_cache_state != "hit")
+  if (ok)
+    m_cache_bytes = size;
+  if (ok && m_cache_state.find("saved") == std::string::npos)
     m_cache_state += ", saved";
 }
 
@@ -791,7 +1009,10 @@ void VulkanBackend::shutdown()
     if (m_fence) vk.vkDestroyFence(m_device, m_fence, nullptr);
     if (m_cmdpool) vk.vkDestroyCommandPool(m_device, m_cmdpool, nullptr);
     if (m_pool) vk.vkDestroyDescriptorPool(m_device, m_pool, nullptr);
-    if (m_pipeline) vk.vkDestroyPipeline(m_device, m_pipeline, nullptr);
+    for (auto& kv : m_pipelines)
+      vk.vkDestroyPipeline(m_device, kv.second, nullptr);
+    m_pipelines.clear();
+    if (m_cache) vk.vkDestroyPipelineCache(m_device, m_cache, nullptr);
     if (m_layout) vk.vkDestroyPipelineLayout(m_device, m_layout, nullptr);
     if (m_dsl) vk.vkDestroyDescriptorSetLayout(m_device, m_dsl, nullptr);
     if (m_shader) vk.vkDestroyShaderModule(m_device, m_shader, nullptr);
@@ -926,6 +1147,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   const VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
   m_new_buffers = 0;
+  m_new_pipelines = 0;
+  m_pipeline_ms = 0;
   Buffer* bufs = m_bufs;
   Buffer* step_params = m_step_params;
   Buffer& readback = m_readback;
@@ -1003,6 +1226,34 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, error);
   ok = ok && createBuffer(bufs[B_EDGE_SAMPLES], 16 * (VkDeviceSize) list_cap, SSBO, false,
                  error);
+
+  /* the pipeline of every step this render runs */
+  VkPipeline pipes[S_COUNT] = {};
+  {
+    const bool spec = Specialize();
+    bool used[S_COUNT] = {};
+    used[S_TRACE] = true;
+    if (f.edge_pass) {
+      if (edge_list)
+        used[S_EDGE_FIND] = used[S_EDGE_ARGS] = used[S_EDGE_SAMPLE] =
+            used[S_EDGE_MERGE] = true;
+      else
+        used[S_EDGE] = true;
+    }
+    if (f.outline_pass)
+      used[S_OUTLINE_DELTA] = used[S_OUTLINE_FILL] = used[S_OUTLINE_DRAW] = true;
+    if (anti_mag)
+      used[S_ANTI] = true;
+    for (int st = 0; ok && st < S_COUNT; ++st) {
+      if (!used[st])
+        continue;
+      pipes[st] = spec ? getPipeline(st, f.features, error)
+                       : getPipeline(-1, 0xFFFFFFFFu, error);
+      ok = pipes[st] != VK_NULL_HANDLE;
+    }
+    if (ok && m_new_pipelines && m_cache)
+      savePipelineCache(m_cache, m_cache_bytes);
+  }
 
   p_alloc = ms_since(tp);
   tp = pclock::now();
@@ -1087,14 +1338,20 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   const uint32_t height = (uint32_t) f.height;
   const uint32_t gx = (width + 7) / 8;
 
+  /* bind the pipeline and the descriptor set of a step */
+  auto bind_step = [&](int step) {
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[step]);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[step], 0, nullptr);
+  };
+
   /* Dispatch `rows` rows starting at row y0 (rows a multiple of 8, or the
    * rest of the image). */
   auto dispatch_rows = [&](int step, uint32_t y0, uint32_t rows) {
     const int32_t origin[4] = {0, (int32_t) y0, 0, 0};
     vk.vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
         sizeof(origin), origin);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-        &sets[step], 0, nullptr);
+    bind_step(step);
     vk.vkCmdDispatch(cmd, gx, (rows + 7) / 8, 1);
   };
   auto dispatch = [&](int step) { dispatch_rows(step, 0, height); };
@@ -1115,7 +1372,6 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
             VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
-    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
     record();
     vk.vkEndCommandBuffer(cmd);
 
@@ -1145,19 +1401,16 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     const int32_t origin[4] = {0, 0, 0, 0};
     vk.vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
         sizeof(origin), origin);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-        &sets[S_EDGE_ARGS], 0, nullptr);
+    bind_step(S_EDGE_ARGS);
     vk.vkCmdDispatch(cmd, 1, 1, 1);
     barrier(VK_ACCESS_SHADER_WRITE_BIT,
         VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-        &sets[S_EDGE_SAMPLE], 0, nullptr);
+    bind_step(S_EDGE_SAMPLE);
     vk.vkCmdDispatchIndirect(cmd, bufs[B_EDGE_LIST].buffer, 4);
     compute_barrier();
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-        &sets[S_EDGE_MERGE], 0, nullptr);
+    bind_step(S_EDGE_MERGE);
     vk.vkCmdDispatchIndirect(cmd, bufs[B_EDGE_LIST].buffer, 16);
   };
 
@@ -1250,8 +1503,7 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
       const int32_t origin[4] = {0, 0, anti_mag, 0};
       vk.vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
           sizeof(origin), origin);
-      vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
-          &sets[S_ANTI], 0, nullptr);
+      bind_step(S_ANTI);
       vk.vkCmdDispatch(cmd, (anti_w + 7) / 8, (anti_h + 7) / 8, 1);
     }
     barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -1271,11 +1523,13 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
   tp = pclock::now();
 
   {
-    char buf[160];
+    char buf[256];
     snprintf(buf, sizeof(buf),
-        "%d trace band(s), %d edge band(s)%s, %d submissions, longest %4.3f sec%s",
+        "%d trace band(s), %d edge band(s)%s, %d submissions, longest %4.3f sec%s,"
+        " features %04x%s, %d new pipeline(s) %.0f ms",
         trace_bands, edge_bands, edge_list ? " (work list)" : "", n_submits, longest,
-        anti_mag ? ", antialias on the GPU" : "");
+        anti_mag ? ", antialias on the GPU" : "", Specialize() ? f.features : 0xFFFFu,
+        m_no_fma ? " no-FMA" : "", m_new_pipelines, m_pipeline_ms);
     m_stats = buf;
   }
 

@@ -539,6 +539,53 @@ static void PackGlyph(PyMOLGlobals* G, int char_id, std::vector<uint32_t>& glyph
   memcpy(glyphs.data() + offset, pm.buffer, n * 4); /* little endian only */
 }
 
+/* What the tracing steps of this frame may meet (FEAT_* bits), so the
+ * backend can use pipelines without the code for everything else (smaller
+ * kernels use fewer registers, which matters most on integrated GPUs).
+ * PYMOL_RAY_GPU_SPECIALIZE=0 keeps the generic kernel. Every image is the
+ * same either way. */
+static uint32_t FrameFeatures(const Frame& f)
+{
+  const char* env = getenv("PYMOL_RAY_GPU_SPECIALIZE");
+  if (env && env[0] == '0')
+    return 0xFFFFFFFFu;
+  const GParams& P = f.params;
+  uint32_t feat = 0;
+  for (const GPrim& g : f.cam_prims) {
+    if (g.d[0] < 8)
+      feat |= 1u << g.d[0];
+    if (g.d[3] != 0)
+      feat |= FEAT_TRANS; /* asfloat(d.w) = transparency */
+  }
+  for (const GShade& s : f.shades) {
+    if (s.ic[3] != 0.0F)
+      feat |= FEAT_TEXTURE;
+  }
+  if (feat & (1u << cPrimTriangle)) {
+    for (size_t i = 0; i < f.shades.size() && !(feat & FEAT_TRANS); ++i) {
+      const GShade& s = f.shades[i];
+      if (s.n0[3] != 0.0F || s.n1[3] != 0.0F || s.n2[3] != 0.0F)
+        feat |= FEAT_TRANS; /* per vertex transparency */
+    }
+  }
+  if (P.inter0[0] != 0) {
+    feat |= FEAT_INTERIOR;
+    if (P.inter0[3] > 0)
+      feat |= FEAT_TEXTURE; /* ray_interior_texture */
+  }
+  if (P.dims[3] > 2)
+    feat |= FEAT_LIGHTS;
+  if (P.flags[0] != 0)
+    feat |= FEAT_SHADOWS;
+  feat |= P.flags3[0] ? FEAT_PERSP : FEAT_ORTHO;
+  if (P.inter1[1] > 0 || P.inter1[2] != 0)
+    feat |= FEAT_COLOR_FX;
+  /* PYMOL_RAY_GPU_SPECIALIZE=+<hex>: turn on more features (for testing) */
+  if (env && env[0] == '+')
+    feat |= (uint32_t) strtoul(env + 1, nullptr, 16);
+  return feat;
+}
+
 static void PackShadesRange(CRay* I, std::vector<GShade>& shades,
     std::vector<uint32_t>& glyphs, std::unordered_map<int, uint32_t>& seen, int a0, int a1)
 {
@@ -1211,6 +1258,8 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
       " Ray: GPU path skipped (too many label glyph texels), using the CPU ray tracer.\n" ENDFB(G);
     return false;
   }
+
+  frame.features = FrameFeatures(frame);
 
   const double t1 = UtilGetSeconds(G);
   const double t_shades = t1 - t0 - t_cam_bvh; /* packing runs inside bvh_all */

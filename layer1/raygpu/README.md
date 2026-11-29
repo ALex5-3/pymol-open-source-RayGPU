@@ -46,6 +46,35 @@ read back.
    same trace. `PYMOL_RAY_GPU_ANTI=0` leaves that fold to the CPU, for
    comparing the two.
 
+Each kernel step runs as its own pipeline, built from the same SPIR-V with
+specialization constants: the step number, and for the steps that trace
+rays (pass 1 and the edge samples) the set of features the scene uses
+(primitive types present, transparency, interior color, `ray_texture`,
+lights and shadows, orthoscopic or perspective camera, chromadepth and
+`ray_blend_colors`). The driver then compiles each pipeline without the code
+it can never run, so a simple scene does not pay, in registers and spilling
+to scratch memory, for labels, ellipsoids or transparency it does not have.
+Pipelines are built on first use and kept for the session (and in the
+pipeline cache file, see Startup). The background setup already builds the
+image space steps and the tracing steps of a default scene (orthoscopic,
+lights with shadows, spheres, sticks and cartoon). The images are the same
+as with one generic kernel: `PYMOL_RAY_GPU_SPECIALIZE=0` uses that generic
+kernel for every step, and `testing/raygpu_profile/specialize_check.py`
+renders a set of feature scenes both ways and checks they are byte
+identical. For that the backend marks every float add, multiply and dot
+product of the SPIR-V `NoContraction` when it loads the kernel, so the
+driver fuses none of them into FMAs (each smaller pipeline would otherwise
+fuse, and round, in other places; the CPU tracer does not fuse either, and
+the GPU images get closer to the CPU ones, for example outlines from 66 to
+98 dB PSNR). On an RTX 4070 Ti and an Intel UHD 770 it made no measurable
+difference in speed. `PYMOL_RAY_GPU_NO_FMA=0` lets the driver fuse again;
+a few multiply-adds marked `precise` then still keep most, but not all,
+pixels identical between pipelines.
+`PYMOL_RAY_GPU_PIPELINE_STATS=1` prints the driver's statistics
+(registers, scratch memory, instructions) of every pipeline it builds,
+where the driver reports them. With `blather` the stats line
+names the feature bits of the render and how many pipelines it had to build.
+
 The tracing passes (pass 1 and the edge pass) run in bands of rows, one GPU
 submission each, so no single call runs long enough for a driver watchdog to
 reset the GPU (Windows TDR, about 2 s). The first band holds about 65k
