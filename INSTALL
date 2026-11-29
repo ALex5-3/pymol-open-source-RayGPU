@@ -32,6 +32,9 @@ REQUIREMENTS
         enable with --json=true)
     - Viskores 1.2+, formerly VTK-m (optional, for isosurface_algorithm=0,
         enable with --use-viskores=1.2)
+    - Vulkan headers and slangc or glslangValidator (optional, for GPU ray
+        tracing with the ray_gpu setting, auto-detected, control with
+        --ray-gpu=auto|yes|no, see layer1/raygpu/README.md)
 
 SETUP OPTIONS
 
