@@ -259,9 +259,9 @@ jobs:
     - name: Build the environment
       run: |
         conda install -y -n base -c conda-forge --override-channels conda-pack
-        conda install -y -c conda-forge --override-channels numpy
-        # Essentials has the Qt parts PyMOL uses, and is half the size
-        pip install PySide6-Essentials
+        # Qt from conda-forge matches the conda runtime libraries (the pip
+        # PySide6 wheels failed to load next to them on Windows)
+        conda install -y -c conda-forge --override-channels numpy pyside6
         pip install --no-deps --no-index --find-links wheelhouse pymol
         python -c "import pymol; from PySide6 import QtWidgets, QtOpenGLWidgets; print('ok')"
 
