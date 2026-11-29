@@ -44,11 +44,16 @@ jobs:
         CIBW_SKIP: "*-musllinux_*"
         CIBW_ARCHS_LINUX: x86_64
         CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+        # AlmaLinux 8 has no glslang package, so the kernel compiler is built
         CIBW_BEFORE_ALL_LINUX: >
           dnf install -y epel-release &&
           dnf config-manager --set-enabled powertools &&
           dnf install -y glew-devel freetype-devel libpng-devel libxml2-devel
-          glm-devel netcdf-devel json-devel vulkan-headers glslang mesa-libGL-devel &&
+          glm-devel netcdf-devel json-devel vulkan-headers mesa-libGL-devel &&
+          git clone --depth 1 --branch 15.1.0 https://github.com/KhronosGroup/glslang.git /tmp/glslang &&
+          cmake -S /tmp/glslang -B /tmp/glslang/build -DCMAKE_BUILD_TYPE=Release
+          -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=ON &&
+          cmake --build /tmp/glslang/build -j4 --target install &&
           git clone --depth 1 https://github.com/rcsb/mmtf-cpp.git /tmp/mmtf-cpp &&
           cp -R /tmp/mmtf-cpp/include/* /usr/local/include/ &&
           git clone --depth 1 --single-branch --branch cpp_master https://github.com/msgpack/msgpack-c.git /tmp/msgpack-c &&
