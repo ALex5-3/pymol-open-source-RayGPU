@@ -268,7 +268,9 @@ jobs:
       run: |
         set -e
         OUT=PyMOL-GPU
-        conda run -n base conda-pack -n portable --format no-archive -o $OUT/env
+        # conda-pack wants the parent of its output folder to exist
+        mkdir -p $OUT
+        conda run -n base conda-pack -n portable --format no-archive -o "$PWD/$OUT/env"
         cp testing/raygpu_portable/README.txt $OUT/
         cp LICENSE $OUT/LICENSE.txt
         case "$RUNNER_OS" in
