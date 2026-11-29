@@ -120,6 +120,23 @@ class TestRayGpu(testing.PyMOLTestCase):
         b = self.get_imagearray(width=W, height=H, ray=1)
         self.assertImageEqual(a, b, count=0)
 
+    def testStrips(self):
+        # images too big for GPU memory render in strips of rows; with a
+        # small pixel limit forced, the result must equal one full pass
+        self._scene('surface')
+        cmd.set('ray_trace_mode', 1)
+        cmd.set('antialias', 3)
+        cmd.set('ray_gpu', 1)
+        full = self.get_imagearray(width=W, height=H, ray=1)
+        os.environ['PYMOL_RAY_GPU_MAX_PIXELS'] = str(W * 3 * 40)
+        try:
+            strips = self.get_imagearray(width=W, height=H, ray=1)
+        finally:
+            del os.environ['PYMOL_RAY_GPU_MAX_PIXELS']
+            cmd.set('ray_gpu', 0)
+        self.assertImageEqual(full, strips, count=0)
+        self._compare()
+
     def testTransparentSurface(self):
         cmd.load(self.datafile('1oky-frag.pdb'))
         cmd.show_as('cartoon')

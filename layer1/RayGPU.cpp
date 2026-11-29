@@ -1087,6 +1087,87 @@ void RayGPUPrewarm()
   raygpu::StartVulkanBackendInit();
 }
 
+/*
+ * Render `frame`, in strips of rows when its image has more pixels than the
+ * backend's buffers can hold (or when an allocation fails anyway). Each strip
+ * traces a band of output rows plus a margin of rows above and below, so the
+ * edge, outline and antialias steps, which read neighbor pixels a few rows
+ * away, see the same pixels as in one pass; the margins are dropped. `frame`
+ * is restored before returning, and `strips` gets the number of strips.
+ */
+static bool RenderStrips(raygpu::Backend* backend, raygpu::Frame& frame,
+    std::string& error, int& strips)
+{
+  using namespace raygpu;
+  const size_t W = frame.width, H = frame.height;
+  const size_t mag = frame.anti_mag ? (size_t) frame.anti_mag : 1;
+  const size_t out_w = frame.anti_mag ? W / mag - 2 : W;
+  const size_t out_h = frame.anti_mag ? H / mag - 2 : H;
+  /* margin in source rows, a multiple of mag so strips start on the
+   * antialias grid; those steps reach at most 6 rows */
+  const size_t margin = mag * ((8 + mag - 1) / mag);
+
+  strips = 1;
+  size_t max_pix = backend->maxPixels(frame);
+  if (!max_pix || W * H <= max_pix) {
+    if (backend->render(frame, error))
+      return true;
+    if (error.find("vkAllocateMemory") == std::string::npos)
+      return false;
+    /* less memory free than the device reports: try strips */
+    max_pix = W * H / 2;
+  }
+
+  const GParams params = frame.params;
+  unsigned int* const image = frame.image;
+  unsigned int* const anti_image = frame.anti_image;
+  unsigned int* const dst = frame.anti_mag ? anti_image : image;
+  std::vector<unsigned int> strip_out;
+  /* source rows a strip needs besides its band: margins, antialias window */
+  const size_t extra = 2 * margin + 2 * mag;
+  bool ok = false;
+  for (;;) {
+    const size_t rows = max_pix / W;
+    if (rows < extra + mag) {
+      if (error.empty())
+        error = "image too wide for the GPU memory";
+      break;
+    }
+    const size_t band = (rows - extra) / mag; /* output rows per strip */
+    ok = true;
+    strips = 0;
+    for (size_t o0 = 0; ok && o0 < out_h; o0 += band) {
+      const size_t o1 = std::min(out_h, o0 + band);
+      const size_t s0 = o0 * mag > margin ? o0 * mag - margin : 0;
+      const size_t s1 = std::min(H, o1 * mag + 2 * mag + margin);
+      const long long hs = (long long) (s1 - s0);
+      const size_t strip_h = frame.anti_mag ? (s1 - s0) / mag - 2 : s1 - s0;
+      frame.params = params;
+      frame.params.dims[1] = (int32_t) hs;
+      frame.params.box[2] = (int32_t) std::min(std::max(params.box[2] - (long long) s0, 0LL), hs);
+      frame.params.box[3] = (int32_t) std::min(std::max(params.box[3] - (long long) s0, 0LL), hs);
+      frame.params.inter1[3] = (int32_t) s0;
+      frame.height = s1 - s0;
+      strip_out.resize(out_w * strip_h);
+      (frame.anti_mag ? frame.anti_image : frame.image) = strip_out.data();
+      ok = backend->render(frame, error);
+      if (ok) /* the strip's row 0 is output row s0 / mag */
+        memcpy(dst + o0 * out_w, strip_out.data() + (o0 - s0 / mag) * out_w,
+            (o1 - o0) * out_w * sizeof(unsigned int));
+      ++strips;
+    }
+    if (ok || error.find("vkAllocateMemory") == std::string::npos)
+      break;
+    max_pix /= 2;
+    error.clear();
+  }
+  frame.params = params;
+  frame.height = H;
+  frame.image = image;
+  frame.anti_image = anti_image;
+  return ok;
+}
+
 bool RayGPURender(CRay* I, RayGPURenderArgs& args)
 {
   using namespace raygpu;
@@ -1264,12 +1345,16 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   const double t1 = UtilGetSeconds(G);
   const double t_shades = t1 - t0 - t_cam_bvh; /* packing runs inside bvh_all */
 
-  if (!backend->render(frame, error)) {
+  int n_strips = 0;
+  if (!RenderStrips(backend, frame, error, n_strips)) {
     PRINTFB(G, FB_Ray, FB_Warnings)
       " Ray-Warning: GPU ray tracing failed (%s). Using the CPU ray tracer.\n",
       error.c_str() ENDFB(G);
     return false;
   }
+  if (n_strips > 1)
+    PRINTFB(G, FB_Ray, FB_Blather)
+      " Ray: GPU image rendered in %d strips of rows (GPU memory).\n", n_strips ENDFB(G);
 
   args.outline_done = frame.outline_pass;
   args.anti_done = frame.anti_mag != 0;

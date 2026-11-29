@@ -135,7 +135,8 @@ struct GParams {
   int32_t inter0[4];   /* check_interior, ray_interior_mode,
                           ray_interior_shadows, ray_interior_texture */
   int32_t inter1[4];   /* interior color source (0 fixed, 1 atomic, 2 per
-                          primitive), chromadepth, ray_blend_colors, unused */
+                          primitive), chromadepth, ray_blend_colors, first
+                          image row of this strip */
   float inter_color[4]; /* fixed interior color */
   float inter_normal[4];
   float wobble[4];      /* ray_texture_settings, unused */
@@ -207,6 +208,9 @@ public:
   virtual const std::string& deviceName() const = 0;
   /* Runs the kernel. On failure returns false and fills `error`. */
   virtual bool render(const Frame& frame, std::string& error) = 0;
+  /* Most pixels one render of `frame` may have (its buffers fit in GPU
+   * memory), 0 = no limit. Bigger images render in strips of rows. */
+  virtual size_t maxPixels(const Frame&) const { return 0; }
   /* One line about the last render (bands, submissions), for blather. */
   virtual std::string lastStats() const { return std::string(); }
   /* Stage times of the last render in ms ("alloc .. upload .. ..."). */

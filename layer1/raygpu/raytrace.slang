@@ -117,7 +117,8 @@ struct Params {
   int4   inter0;    // check_interior, ray_interior_mode, ray_interior_shadows,
                     // ray_interior_texture (-1 = the primitive's own)
   int4   inter1;    // interior color source (0 fixed, 1 atomic, 2 primitive),
-                    // chromadepth, ray_blend_colors, unused
+                    // chromadepth, ray_blend_colors, first image row of
+                    // this strip (big images render in strips of rows)
   float4 inter_color;
   float4 inter_normal;
   float4 wobble;    // ray_texture_settings
@@ -2374,7 +2375,7 @@ void edge_list_step(uint3 tid)
     int x = idx % P.dims.x;
     int y = idx / P.dims.x;
     float px = ((float(x) + 0.5 + P.clip.z) * P.view.z) + P.view.x;
-    float py = ((float(y) + 0.5 + P.clip.z) * P.view.w) + P.view.y;
+    float py = ((float(y + P.inter1.w) + 0.5 + P.clip.z) * P.view.w) + P.view.y;
     edgeSamples[i] = edge_sample(px, py, int(i & 3u));
     return;
   }
@@ -2421,7 +2422,7 @@ void main(uint3 tid : SV_DispatchThreadID)
   bool inBox = (x >= P.box.x) && (x < P.box.y) && (y >= P.box.z) && (y < P.box.w);
 
   float px = ((float(x) + 0.5 + P.clip.z) * P.view.z) + P.view.x;
-  float py = ((float(y) + 0.5 + P.clip.z) * P.view.w) + P.view.y;
+  float py = ((float(y + P.inter1.w) + 0.5 + P.clip.z) * P.view.w) + P.view.y;
 
   if (step == 0) {
     // pass 1: one sample per pixel
