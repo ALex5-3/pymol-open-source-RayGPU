@@ -234,6 +234,7 @@ public:
   std::string lastProfile() const override { return m_profile; }
   std::string initStats() const override { return m_init_stats; }
   bool render(const Frame& frame, std::string& error) override;
+  size_t maxPixels(const Frame& frame) const override;
 
 private:
   bool loadLoader(std::string& error);
@@ -1033,6 +1034,31 @@ int VulkanBackend::findMemoryType(uint32_t bits, VkMemoryPropertyFlags want) con
         (m_memprops.memoryTypes[i].propertyFlags & want) == want)
       return (int) i;
   return -1;
+}
+
+/* The per-pixel buffers of a render (see render) must each fit in one
+ * storage buffer binding, and together in half of the largest device local
+ * heap, leaving the rest for the scene, the display and other programs. */
+size_t VulkanBackend::maxPixels(const Frame& f) const
+{
+  VkDeviceSize heap = 0;
+  for (uint32_t h = 0; h < m_memprops.memoryHeapCount; ++h)
+    if (m_memprops.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+      heap = std::max(heap, m_memprops.memoryHeaps[h].size);
+  /* image, depth, edging, delta, depth2, antialias output */
+  const VkDeviceSize per_pix = 12 + (f.outline_pass ? 12 : 0) + (f.outline_fog ? 4 : 0) +
+                               (f.anti_mag ? 4 : 0);
+  const VkDeviceSize largest = f.outline_pass ? 12 : 4;
+  const VkDeviceSize fixed = VkDeviceSize(128) << 20; /* edge list, slack */
+  VkDeviceSize n = m_props.limits.maxStorageBufferRange / largest;
+  if (heap / 2 > fixed)
+    n = std::min(n, (heap / 2 - fixed) / per_pix);
+  /* pixel indices are 32-bit signed ints in the kernel (3 per pixel in delta) */
+  n = std::min(n, VkDeviceSize(0x7FFFFFFF) / 3);
+  const char* env = getenv("PYMOL_RAY_GPU_MAX_PIXELS");
+  if (env && atoll(env) > 0)
+    n = std::min(n, (VkDeviceSize) atoll(env));
+  return (size_t) n;
 }
 
 /* Make `b` a buffer of at least `size` bytes. A buffer kept from an earlier
