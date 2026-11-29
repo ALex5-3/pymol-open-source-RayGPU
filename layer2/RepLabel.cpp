@@ -1281,7 +1281,6 @@ static void RepLabelRenderRay(RepLabel* I, RenderInfo* info)
           RepLabelRenderRayBackground(I, info, I->labelV[c].color, draw_var);
         }
       }
-      l++;
     }
   }
 #endif
