@@ -315,6 +315,9 @@ bool VulkanBackend::loadLoader(std::string& error)
   const char* names[] = {
 #if defined(__APPLE__)
       "libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib",
+      /* Homebrew (brew install molten-vk) is not on the default dlopen
+       * path. MoltenVK on its own needs no loader or ICD file. */
+      "/opt/homebrew/lib/libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib",
 #else
       "libvulkan.so.1", "libvulkan.so",
 #endif

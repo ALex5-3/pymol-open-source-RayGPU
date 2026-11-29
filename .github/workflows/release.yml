@@ -1,0 +1,246 @@
+name: Release wheels
+
+# Builds ready-to-install PyMOL wheels with GPU ray tracing (ray_gpu) for
+# Linux, Windows and macOS, installs each one into a clean Python and renders
+# a test image, then attaches them to a DRAFT GitHub release. Nothing is
+# public until the draft is published by hand on the Releases page.
+#
+# Start it from the Actions tab (Run workflow, give a tag such as raygpu-v1),
+# or push a tag that starts with raygpu-v. Without a tag it only builds and
+# tests, and the wheels stay downloadable as workflow artifacts.
+#
+# Vulkan is not linked at build time: PyMOL looks for the Vulkan loader when
+# the first GPU render starts, so the wheels need no Vulkan runtime and fall
+# back to the CPU ray tracer on machines without one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag for the draft release (for example raygpu-v1). Empty: build and test only."
+        required: false
+        default: ""
+  push:
+    tags: ["raygpu-v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Build manylinux wheels
+      run: |
+        pip install "cibuildwheel>=3,<5"
+        cibuildwheel --output-dir wheelhouse
+      env:
+        CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
+        CIBW_SKIP: "*-musllinux_*"
+        CIBW_ARCHS_LINUX: x86_64
+        CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+        CIBW_BEFORE_ALL_LINUX: >
+          dnf install -y epel-release &&
+          dnf config-manager --set-enabled powertools &&
+          dnf install -y glew-devel freetype-devel libpng-devel libxml2-devel
+          glm-devel netcdf-devel json-devel vulkan-headers glslang mesa-libGL-devel &&
+          git clone --depth 1 https://github.com/rcsb/mmtf-cpp.git /tmp/mmtf-cpp &&
+          cp -R /tmp/mmtf-cpp/include/* /usr/local/include/ &&
+          git clone --depth 1 --single-branch --branch cpp_master https://github.com/msgpack/msgpack-c.git /tmp/msgpack-c &&
+          cp -R /tmp/msgpack-c/include/* /usr/local/include/
+        CIBW_CONFIG_SETTINGS: "ray-gpu=yes json=True"
+        CIBW_TEST_SKIP: "*"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wheels-linux
+        path: wheelhouse/*.whl
+
+  windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install Miniforge
+      run: |
+        choco install miniforge3
+        echo "$env:CONDA" | Out-File -Append -FilePath $env:GITHUB_PATH
+        echo "$env:CONDA\Scripts" | Out-File -Append -FilePath $env:GITHUB_PATH
+
+    - name: Set up build environment
+      run: |
+        conda init powershell
+        conda create --name build -c conda-forge --override-channels -y `
+            python=${{ matrix.python-version }} pip `
+            freetype glew glm libpng libxml2-devel libnetcdf nlohmann_json `
+            libvulkan-headers glslang
+
+    - name: Get additional sources
+      run: |
+        conda activate build
+        git clone --depth 1 https://github.com/rcsb/mmtf-cpp.git
+        Copy-Item -Recurse -Path mmtf-cpp/include\* -Destination "$env:CONDA_PREFIX\Library\include"
+        git clone --depth 1 --single-branch --branch cpp_master https://github.com/msgpack/msgpack-c.git
+        Copy-Item -Recurse -Path msgpack-c/include\* -Destination "$env:CONDA_PREFIX\Library\include"
+
+    - name: Build and repair the wheel
+      run: |
+        conda activate build
+        pip wheel . -v --no-deps -w dist --config-settings ray-gpu=yes --config-settings json=True
+        if ($LASTEXITCODE -ne 0) { throw "build failed" }
+        pip install delvewheel
+        # copies glew, freetype, libpng, libxml2, netcdf and their DLLs into the wheel
+        delvewheel repair --add-path "$env:CONDA_PREFIX\Library\bin" -w wheelhouse (Get-Item dist\*.whl).FullName
+        if ($LASTEXITCODE -ne 0) { throw "delvewheel failed" }
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wheels-windows-${{ matrix.python-version }}
+        path: wheelhouse/*.whl
+
+  macos:
+    runs-on: macos-15
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      CONDA_ROOT: "/tmp/miniforge"
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install Miniforge (arm64)
+      run: |
+        curl -L -o $CONDA_ROOT.sh https://github.com/conda-forge/miniforge/releases/download/24.11.0-0/Miniforge3-MacOSX-arm64.sh
+        bash $CONDA_ROOT.sh -b -p $CONDA_ROOT
+        echo "${CONDA_ROOT}/bin" >> "$GITHUB_PATH"
+
+    - name: Set up build environment
+      run: |
+        conda create --name build -c conda-forge --override-channels -y \
+            python=${{ matrix.python-version }} pip \
+            freetype glew glm libpng libxml2-devel libnetcdf nlohmann_json \
+            libvulkan-headers glslang
+
+    - name: Get additional sources
+      run: |
+        source activate build
+        git clone --depth 1 https://github.com/rcsb/mmtf-cpp.git
+        cp -R mmtf-cpp/include/* ${CONDA_PREFIX}/include/
+        git clone --depth 1 --single-branch --branch cpp_master https://github.com/msgpack/msgpack-c.git
+        cp -R msgpack-c/include/* ${CONDA_PREFIX}/include/
+
+    - name: Build and repair the wheel
+      run: |
+        source activate build
+        export MACOSX_DEPLOYMENT_TARGET=12.0
+        pip wheel . -v --no-deps -w dist --config-settings ray-gpu=yes --config-settings json=True
+        pip install delocate
+        # copies the conda libraries into the wheel and fixes their paths
+        delocate-wheel -v -w wheelhouse dist/*.whl
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wheels-macos-${{ matrix.python-version }}
+        path: wheelhouse/*.whl
+
+  # Install each wheel into a plain python.org Python (no conda, no build
+  # tools) and render. The Linux and Windows runners have no GPU, which checks
+  # the CPU fallback. The macOS runner has a virtual GPU: with only
+  # "brew install molten-vk" the GPU path must run.
+  test:
+    needs: [linux, windows, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15]
+        python-version: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: wheels-*
+        merge-multiple: true
+        path: wheelhouse
+
+    - name: MoltenVK (macOS only)
+      if: runner.os == 'macOS'
+      run: brew install molten-vk
+
+    - name: OpenGL libraries (Linux only)
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglu1-mesa
+
+    - name: Install the wheel
+      shell: bash
+      run: |
+        python -m pip install numpy
+        python -m pip install --no-index --find-links wheelhouse pymol
+
+    - name: Render with ray_gpu on
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        cat > probe.pml <<'EOF'
+        feedback enable, ray, blather
+        fragment trp
+        show_as sticks
+        orient
+        set ray_gpu, 1
+        png probe.png, width=400, height=300, ray=1
+        EOF
+        pymol -ckq probe.pml 2>&1 | tee probe.log
+        test -s probe.png || { echo "::error::no image written"; exit 1; }
+        if grep -q "Ray: GPU (" probe.log; then
+          echo "rendered on the GPU"
+        elif [ "$RUNNER_OS" = "macOS" ]; then
+          echo "::error::macOS fell back to the CPU with MoltenVK installed"
+          exit 1
+        else
+          echo "no GPU on this runner, CPU fallback rendered the image"
+        fi
+
+  release:
+    needs: test
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: wheels-*
+        merge-multiple: true
+        path: wheelhouse
+
+    - name: Create the draft release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ inputs.tag || github.ref_name }}
+      run: |
+        ls wheelhouse
+        VERSION=$(ls wheelhouse/*.whl | head -1 | xargs basename | cut -d- -f2)
+        URL="https://github.com/$GH_REPO/releases/expanded_assets/$TAG"
+        cat > notes.md <<EOF
+        PyMOL $VERSION with GPU ray tracing (Vulkan). Wheels for Windows (x64),
+        Linux (x86_64) and macOS (Apple silicon), Python 3.11 to 3.14.
+
+        Install:
+
+            pip install PySide6 "pymol==$VERSION" --find-links $URL
+
+        Then in PyMOL: \`set ray_gpu, 1\`. macOS also needs \`brew install molten-vk\`.
+        See the README for details. Built from $GITHUB_SHA.
+        EOF
+        gh release create "$TAG" wheelhouse/*.whl --draft --target "$GITHUB_SHA" \
+            --title "PyMOL GPU ray tracing $TAG" --notes-file notes.md
