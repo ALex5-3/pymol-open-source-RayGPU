@@ -422,3 +422,17 @@ class TestRayGpu(testing.PyMOLTestCase):
         cmd.set('ray_blend_colors', 1)
         cmd.set('ray_blend_red', 0.3)
         self._compare()
+
+    def testSessionKeepsRayGpu(self):
+        # on by default, and a loaded session (perhaps saved by another
+        # PyMOL) neither turns it off nor on
+        cmd.reinitialize()
+        self.assertEqual(cmd.get_setting_int('ray_gpu'), 1)
+        self._scene('sticks')
+        session = cmd.get_session()
+        cmd.set('ray_gpu', 0)
+        cmd.set_session(session)
+        self.assertEqual(cmd.get_setting_int('ray_gpu'), 0)
+        cmd.set('ray_gpu', 1)
+        cmd.set_session(session)
+        self.assertEqual(cmd.get_setting_int('ray_gpu'), 1)
