@@ -149,6 +149,12 @@ struct TileOffset {
 // Label glyph pixmaps, one RGBA texel per word (r in the low byte).
 [[vk::binding(12, 0)]] StructuredBuffer<uint> glyphs;
 [[vk::binding(13, 0)]] RWStructuredBuffer<uint>  antiImage;  // antialias output
+// Edge pass work list (steps 6 to 8): [0] = number of edge pixels found,
+// [1..3] and [4..6] = indirect dispatch sizes of the sample and merge steps,
+// [8 + i] = pixel index of entry i.
+[[vk::binding(14, 0)]] RWStructuredBuffer<uint>  edgeList;
+// The four oversampling words of edge list entry i at [4 i .. 4 i + 3].
+[[vk::binding(15, 0)]] RWStructuredBuffer<uint>  edgeSamples;
 
 // ---------------------------------------------------------------------------
 // Small helpers that copy PyMOL's semantics
@@ -2235,6 +2241,92 @@ void antialias(int x, int y, int mag)
   antiImage[y * out_w + x] = (alpha << 24) | (o.z << 16) | (o.y << 8) | o.x;
 }
 
+// One of the four oversampling offsets of the edge pass.
+uint edge_sample(float px, float py, int k)
+{
+  float ew = P.edge.x;
+  float eh = P.edge.y;
+  float sx = (k < 2) ? (px + ew) : (px - ew);
+  float sy = ((k & 1) == 0) ? (py + eh) : (py - eh);
+  float dd;
+  return shade_sample(sx, sy, 0u, dd);
+}
+
+// Average the pass 1 color of pixel idx with its four edge samples.
+void edge_merge(int idx, uint w4[4])
+{
+  uint p0 = edging[idx];
+  uint4 c = uint4(p0 & 0xFFu, (p0 >> 8) & 0xFFu, (p0 >> 16) & 0xFFu, p0 >> 24);
+  uint4 avg = c;
+  uint4 aavg = uint4(c.x * c.w, c.y * c.w, c.z * c.w, c.w);
+  uint cnt = 1u;
+
+  for (int k = 0; k < 4; k++) {
+    uint w = w4[k];
+    uint4 q = uint4(w & 0xFFu, (w >> 8) & 0xFFu, (w >> 16) & 0xFFu, w >> 24);
+    avg += q;
+    aavg += uint4(q.x * q.w, q.y * q.w, q.z * q.w, q.w);
+    cnt++;
+  }
+
+  uint4 o;
+  if (aavg.w != 0u) {
+    uint c4 = aavg.w;
+    o = uint4(aavg.x / c4, aavg.y / c4, aavg.z / c4, c4 / cnt);
+  } else {
+    o = avg / cnt;
+  }
+  o = min(o, uint4(255u, 255u, 255u, 255u));
+
+  if ((P.flags.z != 0) && (o.w < 255u)) {
+    float bkpart = float(255u - o.w) / 255.0;
+    float ppart = 1.0 - bkpart;
+    o.x = uint(round_pymol(bkpart * P.bkrd.x * 255.0 + ppart * float(o.x))) & 0xFFu;
+    o.y = uint(round_pymol(bkpart * P.bkrd.y * 255.0 + ppart * float(o.y))) & 0xFFu;
+    o.z = uint(round_pymol(bkpart * P.bkrd.z * 255.0 + ppart * float(o.z))) & 0xFFu;
+    o.w = 255u;
+  }
+  image[idx] = (o.w << 24) | (o.z << 16) | (o.y << 8) | o.x;
+}
+
+// Edge list steps, over a 1D list: groups along x, 64 entries per group.
+//   7: indirect dispatch sizes for steps 8 and 9 (one thread)
+//   8: one oversampling ray per thread (4 per edge pixel)
+//   9: merge the 4 samples of each edge pixel into the image
+void edge_list_step(uint3 tid)
+{
+  uint i = (tid.x >> 3u) * 64u + tid.y * 8u + (tid.x & 7u);
+  uint n = edgeList[0];
+  if (P.dims.z == 7) {
+    if (i == 0u) {
+      edgeList[1] = (4u * n + 63u) / 64u;
+      edgeList[2] = 1u;
+      edgeList[3] = 1u;
+      edgeList[4] = (n + 63u) / 64u;
+      edgeList[5] = 1u;
+      edgeList[6] = 1u;
+    }
+    return;
+  }
+  if (P.dims.z == 8) {
+    if (i >= 4u * n)
+      return;
+    int idx = int(edgeList[8u + (i >> 2u)]);
+    int x = idx % P.dims.x;
+    int y = idx / P.dims.x;
+    float px = ((float(x) + 0.5 + P.clip.z) * P.view.z) + P.view.x;
+    float py = ((float(y) + 0.5 + P.clip.z) * P.view.w) + P.view.y;
+    edgeSamples[i] = edge_sample(px, py, int(i & 3u));
+    return;
+  }
+  if (i >= n)
+    return;
+  uint w4[4];
+  for (int k = 0; k < 4; k++)
+    w4[k] = edgeSamples[4u * i + uint(k)];
+  edge_merge(int(edgeList[8u + i]), w4);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
@@ -2244,6 +2336,10 @@ void main(uint3 tid : SV_DispatchThreadID)
   int y = int(tid.y) + tile.origin.y;
   if (P.dims.z == 5) {
     antialias(x, y, tile.origin.z);
+    return;
+  }
+  if (P.dims.z >= 7) {
+    edge_list_step(tid);
     return;
   }
   if (x >= width || y >= height)
@@ -2285,42 +2381,17 @@ void main(uint3 tid : SV_DispatchThreadID)
     return;
   if (!find_edge(idx, width, P.flags2.w, P.words.x))
     return;
-
-  uint p0 = edging[idx];
-  uint4 c = uint4(p0 & 0xFFu, (p0 >> 8) & 0xFFu, (p0 >> 16) & 0xFFu, p0 >> 24);
-  uint4 avg = c;
-  uint4 aavg = uint4(c.x * c.w, c.y * c.w, c.z * c.w, c.w);
-  uint cnt = 1u;
-
-  float ew = P.edge.x;
-  float eh = P.edge.y;
-  for (int k = 0; k < 4; k++) {
-    float sx = (k < 2) ? (px + ew) : (px - ew);
-    float sy = ((k & 1) == 0) ? (py + eh) : (py - eh);
-    float dd;
-    uint w = shade_sample(sx, sy, 0u, dd);
-    uint4 q = uint4(w & 0xFFu, (w >> 8) & 0xFFu, (w >> 16) & 0xFFu, w >> 24);
-    avg += q;
-    aavg += uint4(q.x * q.w, q.y * q.w, q.z * q.w, q.w);
-    cnt++;
+  if (P.dims.z == 6) {
+    // edge list: record the pixel, the samples run in steps 7 and 8
+    uint slot;
+    InterlockedAdd(edgeList[0], 1u, slot);
+    edgeList[8u + slot] = uint(idx);
+    return;
   }
 
-  uint4 o;
-  if (aavg.w != 0u) {
-    uint c4 = aavg.w;
-    o = uint4(aavg.x / c4, aavg.y / c4, aavg.z / c4, c4 / cnt);
-  } else {
-    o = avg / cnt;
-  }
-  o = min(o, uint4(255u, 255u, 255u, 255u));
-
-  if ((P.flags.z != 0) && (o.w < 255u)) {
-    float bkpart = float(255u - o.w) / 255.0;
-    float ppart = 1.0 - bkpart;
-    o.x = uint(round_pymol(bkpart * P.bkrd.x * 255.0 + ppart * float(o.x))) & 0xFFu;
-    o.y = uint(round_pymol(bkpart * P.bkrd.y * 255.0 + ppart * float(o.y))) & 0xFFu;
-    o.z = uint(round_pymol(bkpart * P.bkrd.z * 255.0 + ppart * float(o.z))) & 0xFFu;
-    o.w = 255u;
-  }
-  image[idx] = (o.w << 24) | (o.z << 16) | (o.y << 8) | o.x;
+  uint w4[4];
+  for (int k = 0; k < 4; k++)
+    w4[k] = edge_sample(px, py, k);
+  edge_merge(idx, w4);
 }
+

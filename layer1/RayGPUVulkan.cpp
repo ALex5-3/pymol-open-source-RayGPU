@@ -98,6 +98,8 @@ struct VkApi {
   VKFN(vkCmdPushConstants);
   VKFN(vkCmdPipelineBarrier);
   VKFN(vkCmdCopyBuffer);
+  VKFN(vkCmdFillBuffer);
+  VKFN(vkCmdDispatchIndirect);
   VKFN(vkCreateFence);
   VKFN(vkDestroyFence);
   VKFN(vkResetFences);
@@ -112,6 +114,8 @@ struct Buffer {
   VkDeviceMemory memory = VK_NULL_HANDLE;
   VkDeviceSize size = 0;
   void* mapped = nullptr;
+  VkBufferUsageFlags usage = 0;
+  bool host_visible = false;
 };
 
 enum Binding {
@@ -129,6 +133,8 @@ enum Binding {
   B_DEPTH2, /* outline pass: depth fill target */
   B_GLYPHS, /* label glyph texels */
   B_ANTI,   /* antialias step output (final image size) */
+  B_EDGE_LIST,    /* edge pass: count, indirect sizes, edge pixel indices */
+  B_EDGE_SAMPLES, /* edge pass: 4 sample words per edge pixel */
   B_COUNT
 };
 
@@ -141,6 +147,10 @@ enum Step {
   S_OUTLINE_FILL,
   S_OUTLINE_DRAW,
   S_ANTI,
+  S_EDGE_FIND,   /* edge pass with a work list: find edge pixels, */
+  S_EDGE_ARGS,   /* size the next two dispatches, */
+  S_EDGE_SAMPLE, /* one oversampling ray per thread, */
+  S_EDGE_MERGE,  /* average them into the image */
   S_COUNT
 };
 
@@ -152,6 +162,7 @@ public:
   bool init(std::string& error);
   const std::string& deviceName() const override { return m_name; }
   std::string lastStats() const override { return m_stats; }
+  std::string lastProfile() const override { return m_profile; }
   std::string initStats() const override { return m_init_stats; }
   bool render(const Frame& frame, std::string& error) override;
 
@@ -184,7 +195,17 @@ private:
   VkDescriptorPool m_pool = VK_NULL_HANDLE;
   VkCommandPool m_cmdpool = VK_NULL_HANDLE;
   VkFence m_fence = VK_NULL_HANDLE;
+  /* Buffers are kept from one render to the next and reused while they
+   * fit, so a render does not pay for allocating (and the driver for
+   * clearing) hundreds of MB again. See releaseBuffers. */
+  Buffer m_bufs[B_COUNT];
+  Buffer m_step_params[S_COUNT];
+  Buffer m_readback;
+  std::vector<Buffer> m_staging;
+  void releaseBuffers();
+  int m_new_buffers = 0; /* buffers created by the current render */
   std::string m_stats;
+  std::string m_profile;
   std::string m_init_stats;
   std::string m_cache_state = "off";
   std::string m_name;
@@ -450,6 +471,8 @@ bool VulkanBackend::init(std::string& error)
   LOADD(vkCmdPushConstants);
   LOADD(vkCmdPipelineBarrier);
   LOADD(vkCmdCopyBuffer);
+  LOADD(vkCmdFillBuffer);
+  LOADD(vkCmdDispatchIndirect);
   LOADD(vkCreateFence);
   LOADD(vkDestroyFence);
   LOADD(vkResetFences);
@@ -750,9 +773,21 @@ void VulkanBackend::savePipelineCache(VkPipelineCache cache, size_t loaded_bytes
     m_cache_state += ", saved";
 }
 
+void VulkanBackend::releaseBuffers()
+{
+  for (auto& b : m_bufs)
+    destroyBuffer(b);
+  for (auto& b : m_step_params)
+    destroyBuffer(b);
+  destroyBuffer(m_readback);
+  for (auto& b : m_staging)
+    destroyBuffer(b);
+}
+
 void VulkanBackend::shutdown()
 {
   if (m_device) {
+    releaseBuffers();
     if (m_fence) vk.vkDestroyFence(m_device, m_fence, nullptr);
     if (m_cmdpool) vk.vkDestroyCommandPool(m_device, m_cmdpool, nullptr);
     if (m_pool) vk.vkDestroyDescriptorPool(m_device, m_pool, nullptr);
@@ -779,10 +814,22 @@ int VulkanBackend::findMemoryType(uint32_t bits, VkMemoryPropertyFlags want) con
   return -1;
 }
 
+/* Make `b` a buffer of at least `size` bytes. A buffer kept from an earlier
+ * render is reused when it has the same kind and is not much bigger than
+ * needed; otherwise it is replaced. */
 bool VulkanBackend::createBuffer(Buffer& b, VkDeviceSize size,
     VkBufferUsageFlags usage, bool host_visible, std::string& error)
 {
-  b.size = size ? size : 16;
+  if (!size)
+    size = 16;
+  if (b.buffer && b.usage == usage && b.host_visible == host_visible && size <= b.size &&
+      b.size <= 2 * size + (VkDeviceSize(1) << 20))
+    return true;
+  destroyBuffer(b);
+  ++m_new_buffers;
+  b.size = size;
+  b.usage = usage;
+  b.host_visible = host_visible;
   VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bci.size = b.size;
   bci.usage = usage;
@@ -851,8 +898,12 @@ bool VulkanBackend::upload(Buffer& dst, const void* data, size_t bytes,
     memcpy(dst.mapped, data, bytes);
     return true;
   }
-  staging.emplace_back();
-  Buffer& s = staging.back();
+  const size_t si = pairs.size();
+  if (si >= staging.size()) {
+    error = "too many staging buffers";
+    return false;
+  }
+  Buffer& s = staging[si];
   if (!createBuffer(s, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, error))
     return false;
   memcpy(s.mapped, data, bytes);
@@ -864,13 +915,23 @@ bool VulkanBackend::upload(Buffer& dst, const void* data, size_t bytes,
 
 bool VulkanBackend::render(const Frame& f, std::string& error)
 {
+  using pclock = std::chrono::steady_clock;
+  auto ms_since = [](pclock::time_point t) {
+    return std::chrono::duration<double, std::milli>(pclock::now() - t).count();
+  };
+  auto tp = pclock::now();
+  double p_alloc = 0, p_desc = 0, p_upload = 0, p_trace = 0, p_edge = 0, p_final = 0,
+         p_read = 0, p_free = 0;
   const size_t npix = f.width * f.height;
   const VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
-  Buffer bufs[B_COUNT];
-  Buffer step_params[S_COUNT], readback;
-  std::vector<Buffer> staging;
-  staging.reserve(32); /* pairs keep pointers into it: never reallocate */
+  m_new_buffers = 0;
+  Buffer* bufs = m_bufs;
+  Buffer* step_params = m_step_params;
+  Buffer& readback = m_readback;
+  std::vector<Buffer>& staging = m_staging;
+  if (staging.size() < 32)
+    staging.resize(32); /* pairs keep pointers into it: never reallocate */
   std::vector<VkBufferCopy> copies;
   std::vector<std::pair<Buffer*, Buffer*>> pairs;
   bool ok = true;
@@ -930,7 +991,21 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
                  SSBO | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, error);
   ok = ok && createBuffer(readback, out_pix * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
                  error);
+  /* Edge pass work list (PYMOL_RAY_GPU_EDGE_LIST=0: the older pass that
+   * traces in place, one thread per pixel). Each band first lists its edge
+   * pixels, then traces their samples one per thread, so the GPU is not
+   * left mostly idle by the few pixels that are edges. */
+  const char* el_env = getenv("PYMOL_RAY_GPU_EDGE_LIST");
+  const bool edge_list = f.edge_pass && !(el_env && el_env[0] == '0');
+  const uint32_t list_cap = edge_list ? (uint32_t) std::min<size_t>(npix, 1u << 22) : 1;
+  ok = ok && createBuffer(bufs[B_EDGE_LIST], 4 * (8 + (VkDeviceSize) list_cap),
+                 SSBO | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, error);
+  ok = ok && createBuffer(bufs[B_EDGE_SAMPLES], 16 * (VkDeviceSize) list_cap, SSBO, false,
+                 error);
 
+  p_alloc = ms_since(tp);
+  tp = pclock::now();
   VkDescriptorSet sets[S_COUNT] = {};
   if (ok) {
     vk.vkResetDescriptorPool(m_device, m_pool, 0);
@@ -1059,18 +1134,52 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     return ok;
   };
 
+  /* edge pass of rows [y0, y0 + rows) through the work list */
+  auto edge_list_band = [&](uint32_t y0, uint32_t rows) {
+    vk.vkCmdFillBuffer(cmd, bufs[B_EDGE_LIST].buffer, 0, 32, 0);
+    barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    dispatch_rows(S_EDGE_FIND, y0, rows);
+    compute_barrier();
+    const int32_t origin[4] = {0, 0, 0, 0};
+    vk.vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+        sizeof(origin), origin);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[S_EDGE_ARGS], 0, nullptr);
+    vk.vkCmdDispatch(cmd, 1, 1, 1);
+    barrier(VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[S_EDGE_SAMPLE], 0, nullptr);
+    vk.vkCmdDispatchIndirect(cmd, bufs[B_EDGE_LIST].buffer, 4);
+    compute_barrier();
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_layout, 0, 1,
+        &sets[S_EDGE_MERGE], 0, nullptr);
+    vk.vkCmdDispatchIndirect(cmd, bufs[B_EDGE_LIST].buffer, 16);
+  };
+
   /* Run a tracing step over the whole image in adaptive bands. */
   double longest = 0.0;
   auto run_bands = [&](int step) -> int {
+    const bool listed = step == S_EDGE && edge_list;
+    /* a band of the listed edge pass must fit the work list */
+    const uint32_t max_rows = listed ? std::max(8u, (list_cap / std::max(width, 1u)) & ~7u)
+                                     : UINT32_MAX;
     uint32_t rows = fixed_rows;
     if (!rows)
       rows = std::max(8u, kFirstBandPixels / std::max(width, 1u));
     int bands = 0;
     for (uint32_t y0 = 0; ok && y0 < height;) {
-      rows = std::max(8u, (rows + 7) & ~7u);
+      rows = std::min(max_rows, std::max(8u, (rows + 7) & ~7u));
       const uint32_t n = std::min(rows, height - y0);
       const auto t0 = std::chrono::steady_clock::now();
-      submit([&]() { dispatch_rows(step, y0, n); });
+      if (listed)
+        submit([&]() { edge_list_band(y0, n); });
+      else
+        submit([&]() { dispatch_rows(step, y0, n); });
       const double dt = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - t0).count();
       longest = std::max(longest, dt);
@@ -1085,6 +1194,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     return bands;
   };
 
+  p_desc = ms_since(tp);
+  tp = pclock::now();
   /* 1. uploads */
   submit([&]() {
     for (size_t i = 0; i < pairs.size(); ++i)
@@ -1092,8 +1203,12 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
           &copies[i]);
   });
 
+  p_upload = ms_since(tp);
+  tp = pclock::now();
   /* 2. primary rays, shading and shadows */
   const int trace_bands = run_bands(S_TRACE);
+  p_trace = ms_since(tp);
+  tp = pclock::now();
 
   /* 3. edge oversampling: reads a frozen copy of the pass 1 image */
   int edge_bands = 0;
@@ -1104,6 +1219,8 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
     });
     edge_bands = run_bands(S_EDGE);
   }
+  p_edge = ms_since(tp);
+  tp = pclock::now();
 
   /* 4. outlines (image space, cheap) and read back */
   submit([&]() {
@@ -1146,25 +1263,57 @@ bool VulkanBackend::render(const Frame& f, std::string& error)
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
   });
 
+  p_final = ms_since(tp);
+  tp = pclock::now();
   if (ok)
     memcpy(anti_mag ? f.anti_image : f.image, readback.mapped, out_pix * 4);
+  p_read = ms_since(tp);
+  tp = pclock::now();
 
   {
     char buf[160];
     snprintf(buf, sizeof(buf),
-        "%d trace band(s), %d edge band(s), %d submissions, longest %4.3f sec%s",
-        trace_bands, edge_bands, n_submits, longest,
+        "%d trace band(s), %d edge band(s)%s, %d submissions, longest %4.3f sec%s",
+        trace_bands, edge_bands, edge_list ? " (work list)" : "", n_submits, longest,
         anti_mag ? ", antialias on the GPU" : "");
     m_stats = buf;
   }
 
-  for (auto& b : bufs)
-    destroyBuffer(b);
-  for (int st = 0; st < S_COUNT; ++st)
-    destroyBuffer(step_params[st]);
-  destroyBuffer(readback);
-  for (auto& s : staging)
-    destroyBuffer(s);
+  /* keep the buffers for the next render, unless they hold more than
+   * 2 GB or a quarter of the GPU's largest memory heap, the render failed,
+   * or PYMOL_RAY_GPU_KEEP_BUFFERS=0 */
+  VkDeviceSize kept = m_readback.size;
+  bool released = false;
+  {
+    for (auto& b : m_bufs)
+      kept += b.size;
+    for (auto& b : m_staging)
+      kept += b.size;
+    const char* keep_env = getenv("PYMOL_RAY_GPU_KEEP_BUFFERS");
+    VkDeviceSize heap = 0;
+    for (uint32_t h = 0; h < m_memprops.memoryHeapCount; ++h)
+      if (m_memprops.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        heap = std::max(heap, m_memprops.memoryHeaps[h].size);
+    const VkDeviceSize limit = std::min(VkDeviceSize(2) << 30, std::max(heap / 4,
+                                                                    VkDeviceSize(256) << 20));
+    if (!ok || kept > limit || (keep_env && keep_env[0] == '0')) {
+      releaseBuffers();
+      released = true;
+    }
+  }
+  p_free = ms_since(tp);
+  {
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+        "alloc %.1f desc %.1f upload %.1f trace %.1f edge %.1f final %.1f read %.1f"
+        " free %.1f | upload MB %.1f, %d new buffers, %.0f MB %s",
+        p_alloc, p_desc, p_upload, p_trace, p_edge, p_final, p_read, p_free,
+        (f.cam_prims.size() * sizeof(GPrim) + f.cam_nodes.size() * sizeof(GNode) +
+            f.light_prims.size() * sizeof(GPrim) + f.light_nodes.size() * sizeof(GNode) +
+            f.shades.size() * sizeof(GShade) + f.glyphs.size() * 4) / 1048576.0,
+        m_new_buffers, kept / 1048576.0, released ? "released" : "kept");
+    m_profile = buf;
+  }
   return ok;
 }
 

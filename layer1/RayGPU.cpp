@@ -24,6 +24,12 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #ifndef _PYMOL_RAY_GPU
@@ -67,36 +73,51 @@ static float u2f(uint32_t u)
 }
 
 /* ---------------------------------------------------------------------- */
-/* BVH: binned SAH over primitive boxes, built on the CPU. */
+/* BVH: binned SAH over primitive boxes, built on the CPU.
+ *
+ * Big trees are built on several threads. Every split depends only on the
+ * primitives in its own range of `order`, so ranges can be split by any
+ * thread in any order: large ranges go to a shared queue, small ones are
+ * finished by the thread that made them. Nodes are taken from a counter
+ * (a tree over n primitives has at most 2n - 1 nodes), so only the node
+ * numbering depends on timing. Shape and leaf order are those of a single
+ * threaded build, and the images are identical.
+ * PYMOL_RAY_GPU_BVH_THREADS=<n> sets the thread count (1: calling thread
+ * only). */
 
-void BuildBVH(const std::vector<AABB>& boxes, std::vector<GNode>& nodes,
-    std::vector<uint32_t>& order, int max_leaf, int max_depth)
+namespace {
+
+struct BVHTask {
+  uint32_t node, begin, end;
+  int depth;
+};
+
+struct BVHInput {
+  const std::vector<AABB>& boxes;
+  const std::vector<float>& cen;
+  std::vector<uint32_t>& order; /* tasks touch disjoint ranges only */
+  int max_leaf, max_depth;
+};
+
+
+/* Build the subtree of `root`. Children with more than `share_above`
+ * primitives go to `share` (when set), the rest are built here. */
+void BuildRange(const BVHInput& in, std::vector<GNode>& nodes,
+    std::atomic<uint32_t>& next_node, BVHTask root, uint32_t share_above,
+    const std::function<void(const BVHTask&)>& share)
 {
-  const uint32_t n = (uint32_t) boxes.size();
-  order.resize(n);
-  for (uint32_t i = 0; i < n; ++i)
-    order[i] = i;
-
-  std::vector<float> cen(3 * (size_t) n);
-  for (uint32_t i = 0; i < n; ++i)
-    for (int k = 0; k < 3; ++k)
-      cen[3 * i + k] = 0.5F * (boxes[i].lo[k] + boxes[i].hi[k]);
-
-  nodes.clear();
-  nodes.reserve(n ? 2 * (size_t) n : 1);
-  nodes.push_back(GNode{});
-
-  struct Task {
-    uint32_t node, begin, end;
-    int depth;
-  };
-  std::vector<Task> stack;
-  stack.push_back({0, 0, n, 0});
+  const std::vector<AABB>& boxes = in.boxes;
+  const std::vector<float>& cen = in.cen;
+  std::vector<uint32_t>& order = in.order;
+  const int max_leaf = in.max_leaf;
+  const int max_depth = in.max_depth;
+  std::vector<BVHTask> stack;
+  stack.push_back(root);
 
   constexpr int NBIN = 16;
 
   while (!stack.empty()) {
-    Task t = stack.back();
+    BVHTask t = stack.back();
     stack.pop_back();
 
     float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
@@ -220,15 +241,104 @@ void BuildBVH(const std::vector<AABB>& boxes, std::vector<GNode>& nodes,
           });
     }
 
-    uint32_t left = (uint32_t) nodes.size();
-    nodes.push_back(GNode{});
-    nodes.push_back(GNode{});
-    GNode& nd = nodes[t.node]; /* re-fetch, push_back may reallocate */
+    const uint32_t left = next_node.fetch_add(2, std::memory_order_relaxed);
+    GNode& nd = nodes[t.node];
     nd.bmin[3] = u2f(left);
     nd.bmax[3] = u2f(0);
-    stack.push_back({left + 1, mid, t.end, t.depth + 1});
-    stack.push_back({left, t.begin, mid, t.depth + 1});
+    const BVHTask kids[2] = {{left + 1, mid, t.end, t.depth + 1},
+        {left, t.begin, mid, t.depth + 1}};
+    for (const BVHTask& k : kids) {
+      if (share && k.end - k.begin > share_above)
+        share(k);
+      else
+        stack.push_back(k);
+    }
   }
+}
+
+unsigned BVHThreads()
+{
+  if (const char* env = getenv("PYMOL_RAY_GPU_BVH_THREADS")) {
+    int n = atoi(env);
+    if (n >= 1)
+      return (unsigned) std::min(n, 64);
+  }
+  unsigned n = std::thread::hardware_concurrency();
+  return n ? std::min(n, 32u) : 1u;
+}
+
+} // namespace
+
+void BuildBVH(const std::vector<AABB>& boxes, std::vector<GNode>& nodes,
+    std::vector<uint32_t>& order, int max_leaf, int max_depth, unsigned threads)
+{
+  const uint32_t n = (uint32_t) boxes.size();
+  order.resize(n);
+  for (uint32_t i = 0; i < n; ++i)
+    order[i] = i;
+
+  std::vector<float> cen(3 * (size_t) n);
+  for (uint32_t i = 0; i < n; ++i)
+    for (int k = 0; k < 3; ++k)
+      cen[3 * i + k] = 0.5F * (boxes[i].lo[k] + boxes[i].hi[k]);
+
+  /* splits never leave a side empty, so there are at most n leaves */
+  nodes.assign(n > 1 ? 2 * (size_t) n - 1 : 1, GNode{});
+  std::atomic<uint32_t> next_node{1};
+  BVHInput in{boxes, cen, order, max_leaf, max_depth};
+  const BVHTask root{0, 0, n, 0};
+
+  if (!threads)
+    threads = BVHThreads();
+  /* below this size threads cost more than they save */
+  constexpr uint32_t kParallelMin = 32768;
+  if (threads <= 1 || n < kParallelMin) {
+    BuildRange(in, nodes, next_node, root, 0, nullptr);
+    nodes.resize(next_node.load());
+    return;
+  }
+
+  /* ranges above this go back to the queue: about 16 per thread keeps the
+   * workers evenly loaded */
+  const uint32_t share_above = std::max<uint32_t>(2048, n / (16 * threads));
+  std::mutex m;
+  std::condition_variable cv;
+  std::vector<BVHTask> queue{root};
+  unsigned busy = 0;
+  auto share = [&](const BVHTask& t) {
+    {
+      std::lock_guard<std::mutex> lock(m);
+      queue.push_back(t);
+    }
+    cv.notify_one();
+  };
+  auto work = [&]() {
+    for (;;) {
+      BVHTask t;
+      {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&]() { return !queue.empty() || busy == 0; });
+        if (queue.empty())
+          return; /* nothing queued and nobody can queue more */
+        t = queue.back();
+        queue.pop_back();
+        ++busy;
+      }
+      BuildRange(in, nodes, next_node, t, share_above, share);
+      {
+        std::lock_guard<std::mutex> lock(m);
+        --busy;
+      }
+      cv.notify_all();
+    }
+  };
+  std::vector<std::thread> pool;
+  for (unsigned w = 1; w < threads; ++w)
+    pool.emplace_back(work);
+  work();
+  for (auto& th : pool)
+    th.join();
+  nodes.resize(next_node.load());
 }
 
 /* ---------------------------------------------------------------------- */
@@ -254,13 +364,10 @@ static void box_point(AABB& b, const float* p, float pad)
  * Pack every primitive of one basis (camera or light space) into GPU records
  * and boxes. Returns false on a primitive type the kernel does not know.
  */
-static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
-    std::vector<GPrim>& prims, std::vector<AABB>& boxes)
+static bool PackBasisRange(CRay* I, const CBasis* B, bool camera, bool perspective,
+    std::vector<GPrim>& prims, std::vector<AABB>& boxes, int a0, int a1)
 {
-  const int n = I->NPrimitive;
-  prims.resize(n);
-  boxes.resize(n);
-  for (int a = 0; a < n; ++a) {
+  for (int a = a0; a < a1; ++a) {
     const CPrimitive* prm = I->Primitive + a;
     const int vert = prm->vert;
     const float* v = B->Vertex + 3 * vert;
@@ -375,6 +482,33 @@ static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
   return true;
 }
 
+/* Pack in chunks on `threads` threads (each record depends only on its
+ * own primitive). */
+static bool PackBasis(CRay* I, const CBasis* B, bool camera, bool perspective,
+    std::vector<GPrim>& prims, std::vector<AABB>& boxes, unsigned threads = 1)
+{
+  const int n = I->NPrimitive;
+  prims.resize(n);
+  boxes.resize(n);
+  const int chunks = (int) std::min<long>(std::max(1u, threads), n / 16384 + 1);
+  if (chunks <= 1)
+    return PackBasisRange(I, B, camera, perspective, prims, boxes, 0, n);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> pool;
+  const int step = (n + chunks - 1) / chunks;
+  for (int c = 0; c < chunks; ++c) {
+    const int b = c * step, e = std::min(n, b + step);
+    if (b < e)
+      pool.emplace_back([&, b, e]() {
+        if (!PackBasisRange(I, B, camera, perspective, prims, boxes, b, e))
+          ok = false;
+      });
+  }
+  for (auto& t : pool)
+    t.join();
+  return ok;
+}
+
 /*
  * Label glyph pixmaps (RGBA, 4 bytes per texel) packed into one array of
  * 32 bit words, each glyph once. Returns the first word of char_id's pixmap
@@ -405,14 +539,11 @@ static void PackGlyph(PyMOLGlobals* G, int char_id, std::vector<uint32_t>& glyph
   memcpy(glyphs.data() + offset, pm.buffer, n * 4); /* little endian only */
 }
 
-static void PackShades(CRay* I, std::vector<GShade>& shades,
-    std::vector<uint32_t>& glyphs)
+static void PackShadesRange(CRay* I, std::vector<GShade>& shades,
+    std::vector<uint32_t>& glyphs, std::unordered_map<int, uint32_t>& seen, int a0, int a1)
 {
-  std::unordered_map<int, uint32_t> seen;
   const CBasis* B = I->Basis + 1;
-  const int n = I->NPrimitive;
-  shades.resize(n);
-  for (int a = 0; a < n; ++a) {
+  for (int a = a0; a < a1; ++a) {
     const CPrimitive* prm = I->Primitive + a;
     GShade& s = shades[a];
     memset(&s, 0, sizeof(s));
@@ -450,12 +581,44 @@ static void PackShades(CRay* I, std::vector<GShade>& shades,
   }
 }
 
+/* Label glyphs are packed in primitive order (their offsets depend on it),
+ * so scenes with labels pack on one thread; others in chunks. */
+static void PackShades(CRay* I, std::vector<GShade>& shades,
+    std::vector<uint32_t>& glyphs, unsigned threads = 1)
+{
+  std::unordered_map<int, uint32_t> seen;
+  const int n = I->NPrimitive;
+  shades.resize(n);
+  int chunks = (int) std::min<long>(std::max(1u, threads), n / 16384 + 1);
+  for (int a = 0; chunks > 1 && a < n; ++a)
+    if (I->Primitive[a].type == cPrimCharacter)
+      chunks = 1;
+  if (chunks <= 1) {
+    PackShadesRange(I, shades, glyphs, seen, 0, n);
+    return;
+  }
+  std::vector<std::thread> pool;
+  const int step = (n + chunks - 1) / chunks;
+  for (int c = 1; c < chunks; ++c) {
+    const int b = c * step, e = std::min(n, b + step);
+    if (b < e)
+      pool.emplace_back([&, b, e]() {
+        std::unordered_map<int, uint32_t> no_glyphs;
+        PackShadesRange(I, shades, glyphs, no_glyphs, b, e);
+      });
+  }
+  PackShadesRange(I, shades, glyphs, seen, 0, std::min(n, step));
+  for (auto& t : pool)
+    t.join();
+}
+
+/* Build the tree over `in` and write the primitives in leaf order to `out`
+ * (room for in.size() records). */
 static void BuildTree(const std::vector<GPrim>& in, const std::vector<AABB>& boxes,
-    std::vector<GPrim>& out, std::vector<GNode>& nodes)
+    GPrim* out, std::vector<GNode>& nodes, unsigned threads)
 {
   std::vector<uint32_t> order;
-  BuildBVH(boxes, nodes, order);
-  out.resize(in.size());
+  BuildBVH(boxes, nodes, order, 4, 48, threads);
   for (size_t i = 0; i < order.size(); ++i)
     out[i] = in[order[i]];
 }
@@ -920,6 +1083,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   const double t0 = UtilGetSeconds(G);
+  double t_cam_pack = 0.0, t_cam_bvh = 0.0, t_light_pack = 0.0, t_shade_pack = 0.0;
 
   RayComputeBox(I);
 
@@ -941,37 +1105,106 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   {
-    std::vector<GPrim> prims, sorted;
-    std::vector<AABB> boxes;
-    std::vector<GNode> nodes;
-    if (!PackBasis(I, I->Basis + 1, true, args.perspective, prims, boxes))
-      return false;
-    BuildTree(prims, boxes, frame.cam_prims, frame.cam_nodes);
+    /* pack the camera basis and each light basis, then build all trees at
+     * once, each on its share of the cores */
+    struct TreeJob {
+      const CBasis* basis = nullptr;
+      bool camera = false;
+      GLight* light = nullptr; /* null: camera tree */
+      GPrim* out = nullptr;    /* where the sorted primitives go */
+      std::vector<GNode> nodes;
+      bool ok = true;
+      double t_pack = 0.0;
+    };
+    const size_t n_prim = (size_t) I->NPrimitive;
+    std::vector<TreeJob> jobs(1);
+    jobs[0].basis = I->Basis + 1;
+    jobs[0].camera = true;
 
     /* one light space BVH per directional light (Basis[2..]) */
+    frame.lights.reserve(I->NBasis);
     for (int bc = 2; bc < I->NBasis; ++bc) {
       const CBasis* L = I->Basis + bc;
       GLight gl;
       memset(&gl, 0, sizeof(gl));
       set4(gl.light, L->LightNormal, 0.0F);
       set4(gl.spec, L->SpecNormal, 0.0F);
-      if (frame.params.flags[0]) {
-        set4(gl.m0, L->Matrix[0], 0.0F);
-        set4(gl.m1, L->Matrix[1], 0.0F);
-        set4(gl.m2, L->Matrix[2], 0.0F);
-        if (!PackBasis(I, L, false, false, prims, boxes))
-          return false;
-        BuildTree(prims, boxes, sorted, nodes);
-        gl.off[0] = (uint32_t) frame.light_nodes.size();
-        gl.off[1] = (uint32_t) frame.light_prims.size();
-        gl.off[2] = 1;
-        frame.light_nodes.insert(frame.light_nodes.end(), nodes.begin(), nodes.end());
-        frame.light_prims.insert(frame.light_prims.end(), sorted.begin(), sorted.end());
-      }
       frame.lights.push_back(gl);
+      if (frame.params.flags[0]) {
+        GLight& fl = frame.lights.back();
+        set4(fl.m0, L->Matrix[0], 0.0F);
+        set4(fl.m1, L->Matrix[1], 0.0F);
+        set4(fl.m2, L->Matrix[2], 0.0F);
+        jobs.emplace_back();
+        jobs.back().basis = L;
+        jobs.back().light = &fl;
+      }
+    }
+
+    double ta = UtilGetSeconds(G);
+    {
+      /* every basis packs one record per primitive; the sorted records go
+       * straight to their place in the frame */
+      frame.cam_prims.resize(n_prim);
+      jobs[0].out = frame.cam_prims.data();
+      frame.light_prims.resize(n_prim * (jobs.size() - 1));
+      for (size_t i = 1; i < jobs.size(); ++i) {
+        jobs[i].light->off[1] = (uint32_t) (n_prim * (i - 1));
+        jobs[i].out = frame.light_prims.data() + n_prim * (i - 1);
+      }
+      const unsigned all = BVHThreads();
+      const unsigned per = std::max(1u, all / (unsigned) jobs.size());
+      const bool persp = args.perspective != 0;
+      auto build = [&, per, persp](TreeJob& j) {
+        std::vector<GPrim> prims;
+        std::vector<AABB> boxes;
+        const auto tp = std::chrono::steady_clock::now();
+        j.ok = PackBasis(I, j.basis, j.camera, j.camera && persp, prims, boxes, per);
+        j.t_pack = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+        if (j.ok)
+          BuildTree(prims, boxes, j.out, j.nodes, per);
+      };
+      /* each basis packs and builds its tree on its own thread, and the
+       * shading records, which do not depend on the trees, are packed on
+       * this one meanwhile */
+      std::vector<std::thread> pool;
+      if (all > 1)
+        for (size_t i = 0; i < jobs.size(); ++i)
+          pool.emplace_back(build, std::ref(jobs[i]));
+      const double ts = UtilGetSeconds(G);
+      PackShades(I, frame.shades, frame.glyphs, std::max(1u, all / 4));
+      t_shade_pack = UtilGetSeconds(G) - ts;
+      if (all <= 1)
+        for (auto& j : jobs)
+          build(j);
+      for (auto& th : pool)
+        th.join();
+      for (auto& j : jobs) {
+        if (!j.ok)
+          return false;
+        (j.camera ? t_cam_pack : t_light_pack) += j.t_pack;
+      }
+    }
+    t_cam_bvh = UtilGetSeconds(G) - ta; /* all trees and shades, together */
+
+    frame.cam_nodes = std::move(jobs[0].nodes);
+    if (jobs.size() == 2) {
+      jobs[1].light->off[0] = 0;
+      jobs[1].light->off[2] = 1;
+      frame.light_nodes = std::move(jobs[1].nodes);
+    } else {
+      size_t n_nodes = 0;
+      for (size_t i = 1; i < jobs.size(); ++i)
+        n_nodes += jobs[i].nodes.size();
+      frame.light_nodes.reserve(n_nodes);
+      for (size_t i = 1; i < jobs.size(); ++i) {
+        TreeJob& j = jobs[i];
+        j.light->off[0] = (uint32_t) frame.light_nodes.size();
+        j.light->off[2] = 1;
+        frame.light_nodes.insert(frame.light_nodes.end(), j.nodes.begin(), j.nodes.end());
+      }
     }
   }
-  PackShades(I, frame.shades, frame.glyphs);
   if (frame.glyphs.size() > (size_t(1) << 24)) {
     /* glyph offsets travel as floats, exact only below 2^24 */
     PRINTFB(G, FB_Ray, FB_Details)
@@ -980,6 +1213,7 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
   }
 
   const double t1 = UtilGetSeconds(G);
+  const double t_shades = t1 - t0 - t_cam_bvh; /* packing runs inside bvh_all */
 
   if (!backend->render(frame, error)) {
     PRINTFB(G, FB_Ray, FB_Warnings)
@@ -997,6 +1231,19 @@ bool RayGPURender(CRay* I, RayGPURenderArgs& args)
     s_device_name.c_str(), I->NPrimitive, (int) frame.cam_nodes.size(),
     (int) frame.light_nodes.size(), t1 - t0, t2 - t1,
     backend->lastStats().c_str() ENDFB(G);
+  /* stage times of this render in ms, for profiling (lines kept short:
+   * feedback lines are cut at FEEDBACK_MAX_OUTPUT) */
+  PRINTFB(G, FB_Ray, FB_Blather)
+    " Ray: GPU profile ms: scene %.1f expand %.1f camera %.1f lights %.1f\n",
+    1e3 * (args.t_render - args.t_scene), 1e3 * (args.t_expand - args.t_render),
+    1e3 * (args.t_first - args.t_expand), 1e3 * (args.t_lights - args.t_first) ENDFB(G);
+  PRINTFB(G, FB_Ray, FB_Blather)
+    " Ray: GPU profile ms: pack_cam %.1f pack_lights %.1f (inside) bvh_all %.1f (%u threads,"
+    " shades %.1f inside) check %.1f other %.1f\n",
+    1e3 * t_cam_pack, 1e3 * t_light_pack, 1e3 * t_cam_bvh, BVHThreads(), 1e3 * t_shade_pack,
+    1e3 * (t0 - args.t_lights), 1e3 * t_shades ENDFB(G);
+  PRINTFB(G, FB_Ray, FB_Blather)
+    " Ray: GPU profile ms: %s\n", backend->lastProfile().c_str() ENDFB(G);
   return true;
 }
 

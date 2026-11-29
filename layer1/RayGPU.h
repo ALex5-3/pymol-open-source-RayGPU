@@ -43,6 +43,13 @@ struct RayGPURenderArgs {
    * set, the GPU also runs the antialias downsample into it. */
   unsigned int* anti_image = nullptr;
   bool anti_done = false;        /* out: anti_image holds the final image */
+  /* Profile marks (UtilGetSeconds) taken by SceneRay and RayRender before
+   * the GPU hook, printed with `feedback enable, ray, blather`. */
+  double t_scene = 0.0;          /* SceneRay start (geometry to ray prims) */
+  double t_render = 0.0;         /* RayRender start */
+  double t_expand = 0.0;         /* after RayExpandPrimitives */
+  double t_first = 0.0;          /* after RayTransformFirst (camera basis) */
+  double t_lights = 0.0;         /* after the light bases (RayTransformBasis) */
 };
 
 /*
@@ -147,10 +154,12 @@ struct AABB {
 /*
  * Build a BVH over `boxes`. On return `nodes` holds the flattened tree
  * (children of an inner node are adjacent, left at index `first`) and
- * `order` maps leaf slots to input indices.
+ * `order` maps leaf slots to input indices. Large trees are built on
+ * several threads; the result has the same shape for any thread count.
  */
 void BuildBVH(const std::vector<AABB>& boxes, std::vector<GNode>& nodes,
-    std::vector<uint32_t>& order, int max_leaf = 4, int max_depth = 48);
+    std::vector<uint32_t>& order, int max_leaf = 4, int max_depth = 48,
+    unsigned threads = 0 /* 0: PYMOL_RAY_GPU_BVH_THREADS or all cores */);
 
 /* Everything one render hands to a backend. */
 struct Frame {
@@ -183,6 +192,8 @@ public:
   virtual bool render(const Frame& frame, std::string& error) = 0;
   /* One line about the last render (bands, submissions), for blather. */
   virtual std::string lastStats() const { return std::string(); }
+  /* Stage times of the last render in ms ("alloc .. upload .. ..."). */
+  virtual std::string lastProfile() const { return std::string(); }
   /* One line about how long setting up the GPU took, for blather. */
   virtual std::string initStats() const { return std::string(); }
 };

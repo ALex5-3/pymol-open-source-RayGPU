@@ -23,11 +23,20 @@ read back.
    space primitives of every directional light (`Basis[2]` onwards) into GPU
    records;
 3. builds one BVH per basis on the CPU (binned SAH, 4 primitives per leaf),
-   so a scene with N lights has N + 1 trees;
+   so a scene with N lights has N + 1 trees. The bases are packed and their
+   trees built at the same time, each on its share of the CPU cores (big
+   trees split their ranges over a shared work queue), while the shading
+   records are packed on the calling thread. The trees have the same shape
+   as a one thread build, so the images do not change.
+   `PYMOL_RAY_GPU_BVH_THREADS=<n>` sets the number of threads;
 4. runs the kernel `raytrace.slang` through the Vulkan backend: pass 1 traces
    one sample per (supersampled) pixel and writes color and depth, pass 2
    re-traces pixels that `find_edge` flags (`ray_oversample_cutoff`) with the
-   same four offsets as the CPU. With `ray_trace_mode` three more steps run
+   same four offsets as the CPU. The edge pass first lists the edge pixels
+   of a band, then traces their samples one per GPU thread and averages
+   them, so the GPU is not left mostly idle by the few pixels that are
+   edges (`PYMOL_RAY_GPU_EDGE_LIST=0` uses the older pass that traces in
+   place; both give the same image). With `ray_trace_mode` three more steps run
    the outline pass of `RayRender`: depth gradients, the depth fill used for
    fog (three times), and the edge test that draws outlines (mode 1), edges
    only (mode 2) or quantized colors with edges (mode 3).
@@ -45,6 +54,12 @@ aiming at 0.1 s and growing at most 1.5x. Banded images are identical to a
 single dispatch. `PYMOL_RAY_GPU_BAND_ROWS=<n>` forces a fixed band height,
 and `feedback enable, ray, blather` prints the band count and the longest
 submission.
+
+GPU buffers are kept from one render to the next and reused while they fit
+(and are not much bigger than needed), so a render does not allocate, and
+the driver does not clear, hundreds of MB again. They are released when
+they would hold more than 2 GB or a quarter of the GPU's memory, after a failed render, or always with
+`PYMOL_RAY_GPU_KEEP_BUFFERS=0`.
 
 The backend picks a discrete GPU first, then an integrated one. On a PC with
 both (for example an NVIDIA card and the Intel graphics built into the CPU),
@@ -142,7 +157,12 @@ through CGO), color ramps, gradient or image backgrounds, `ray_volume`,
 `ray_shadow_decay_factor`, `ray_clip_shadows`, big endian hosts.
 
 With `feedback enable, ray, details` PyMOL prints why a render went to the CPU,
-and with `blather` it prints GPU timings.
+and with `blather` it prints GPU timings, including three "GPU profile
+ms" lines per render with the time of every stage (scene setup, packing,
+tree building, buffer allocation, upload, trace, edge pass, read back).
+`testing/raygpu_profile/` has scripts that collect them for a few small
+and large (GroEL) scenes and check that the faster paths give identical
+images.
 
 ## Building
 
@@ -177,6 +197,6 @@ enabled when the loader offers it). A native Metal host is a later step.
 
 * Large renders run as one dispatch per pass. On Windows a very long dispatch
   can hit the driver timeout (TDR); tiling is a next step.
-* The BVH is rebuilt on the CPU for every render.
+* The BVH is rebuilt on the CPU for every render (in parallel, see above).
 * Images match the CPU within a few pixels per image on silhouettes and
   shadow terminators (float rounding at the exact boundary).
