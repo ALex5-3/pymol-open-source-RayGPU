@@ -5831,8 +5831,12 @@ int ExecutiveSetSession(
   if (ok) {
     tmp = PyDict_GetItemString(session, "settings");
     if (tmp && !partial_restore) {
+      /* ray_gpu is a preference of this PyMOL, not part of the scene:
+       * keep it when a session (maybe from another PyMOL) is loaded */
+      int ray_gpu = SettingGetGlobal_i(G, cSetting_ray_gpu);
       SettingInitGlobal(G, false, false, /* use_defaults */ true);
       SettingSetGlobalsFromPyList(G, tmp);
+      SettingSetGlobal_i(G, cSetting_ray_gpu, ray_gpu);
     }
 
     if (tmp || (!(partial_restore |

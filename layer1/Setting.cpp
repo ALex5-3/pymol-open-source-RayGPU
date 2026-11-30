@@ -677,6 +677,7 @@ static bool is_session_blacklisted(int index) {
   case cSetting_use_shaders:
   case cSetting_pick32bit:
   case cSetting_display_scale_factor:
+  case cSetting_ray_gpu:
 #if defined(_PYMOL_ACTIVEX)
   case cSetting_async_builds:
 #endif

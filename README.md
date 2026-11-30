@@ -1,5 +1,23 @@
 # PyMOL with GPU ray tracing
 
+> ## Quick start: nothing to install
+>
+> 1. Download the file for your computer:
+>    **[Windows](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/latest/download/PyMOL-GPU-Windows.zip)** ·
+>    **[Mac (Apple M1 or newer)](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/latest/download/PyMOL-GPU-macOS.zip)** ·
+>    **[Linux](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/latest/download/PyMOL-GPU-Linux.tar.gz)**
+> 2. Unzip it, for example onto your Desktop (Windows: right-click the file, then "Extract All").
+> 3. Open the new folder and double-click **PyMOL-GPU** (on Linux, run `PyMOL-GPU.sh`).
+>
+> That's it. No admin rights are needed, and the first start takes up to a minute.
+> Ray tracing (`ray`, or saving a picture with `png ... ray=1`) now uses your graphics card.
+> Your normal PyMOL keeps working as before. To remove this one, delete the folder.
+>
+> Type `set ray_gpu, 0` to go back to the normal ray tracer, and `set ray_gpu, 1` to use the graphics card again.
+>
+> If Windows asks whether to run the file, click "Run" (or "More info", then "Run anyway").
+> If the Mac says the file can't be opened, open System Settings, then Privacy & Security, and click "Open Anyway".
+
 This is a fork of [Open-Source PyMOL](https://github.com/schrodinger/pymol-open-source)
 that runs PyMOL's ray tracer (`ray`, `png ray=1`) on the graphics card.
 It uses Vulkan, so it works with GPUs from any vendor, and the pictures are
@@ -35,24 +53,44 @@ several lights) and match it.
 A normal graphics driver already includes Vulkan on Windows and Linux.
 On a Mac, install MoltenVK once with [Homebrew](https://brew.sh): `brew install molten-vk`.
 
-## Install
+## Other ways to install
 
-Prebuilt packages for Windows (x64), Linux (x86_64) and macOS (Apple silicon),
-Python 3.11 to 3.14, are on the [Releases](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases)
-page. The install command for each release is in its notes, for example:
+### Into an Open-Source PyMOL you already have
+
+Paste this line into the PyMOL command line and press Enter:
+
+    /exec(__import__("urllib.request").request.urlopen("https://raw.githubusercontent.com/ALex5-3/pymol-open-source-RayGPU/master/raygpu_install.py").read())
+
+It downloads the matching package and replaces the PyMOL core of that
+installation, then you restart PyMOL. On Windows a small window opens and
+finishes the job after you close PyMOL. This works for Open-Source PyMOL
+installed with pip or conda on Python 3.11 to 3.14. It does not work for the
+commercial PyMOL from Schrodinger, use the quick start download there. To go
+back, reinstall PyMOL the way you installed it first.
+
+### With pip
+
+The quick start above needs nothing installed. If you already use PyMOL from
+Python, there are also prebuilt packages (wheels) for Windows (x64), Linux
+(x86_64) and macOS (Apple silicon), Python 3.11 to 3.14, on the
+[Releases](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases) page.
+The command for each release is in its notes, for example:
 
     pip install PySide6 "pymol==3.2.0a0" --find-links https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/expanded_assets/raygpu-v1
 
-Then start PyMOL with `pymol`. Use a fresh virtual environment if another
-PyMOL is already installed in your Python. To build from source instead,
-see [INSTALL](INSTALL).
+This replaces a PyMOL that was installed with pip into the same Python.
+With the wheels on a Mac, also run `brew install molten-vk` once. To build from source, see
+[INSTALL](INSTALL).
 
 ## Turn it on and off
 
-GPU ray tracing is off by default. In PyMOL:
+GPU ray tracing is on by default. In PyMOL:
 
-    set ray_gpu, 1    # use the GPU for ray tracing
     set ray_gpu, 0    # back to the CPU ray tracer
+    set ray_gpu, 1    # use the GPU for ray tracing again
+
+The setting belongs to your PyMOL, not to the scene: loading a `.pse`
+session, for example one saved in another PyMOL version, does not change it.
 
 To see which path rendered an image, run `feedback enable, ray, blather`
 before `ray`. It prints `Ray: GPU (<your GPU>)` or the reason it used the CPU.

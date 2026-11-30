@@ -25,6 +25,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - "testing/raygpu_portable/**"
 
 permissions:
   contents: write
@@ -219,8 +220,123 @@ jobs:
           echo "no GPU on this runner, CPU fallback rendered the image"
         fi
 
+  # Portable, no-install bundles for people who cannot or do not want to
+  # install anything: unzip and double-click. Each one holds its own Python
+  # (conda-pack), PySide6 and the wheel built above, and on macOS MoltenVK.
+  # The bundle is unpacked into a fresh folder and started the way a user
+  # would, with GPU ray tracing on by default.
+  portable:
+    needs: [linux, windows, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: Linux
+          - os: windows-latest
+            name: Windows
+          - os: macos-15
+            name: macOS
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash -l {0}
+    steps:
+    - uses: actions/checkout@v6
+
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: wheels-*
+        merge-multiple: true
+        path: wheelhouse
+
+    - uses: conda-incubator/setup-miniconda@v3
+      with:
+        miniforge-version: latest
+        activate-environment: portable
+        python-version: "3.12"
+
+    - name: Build the environment
+      run: |
+        conda install -y -n base -c conda-forge --override-channels conda-pack
+        # Qt from conda-forge matches the conda runtime libraries (the pip
+        # PySide6 wheels failed to load next to them on Windows)
+        conda install -y -c conda-forge --override-channels numpy pyside6
+        pip install --no-deps --no-index --find-links wheelhouse pymol
+        python -c "import pymol; from PySide6 import QtWidgets, QtOpenGLWidgets; print('ok')"
+
+    - name: Pack
+      run: |
+        set -e
+        OUT=PyMOL-GPU
+        # conda-pack wants the parent of its output folder to exist
+        mkdir -p $OUT
+        conda run -n base conda-pack -n portable --format no-archive -o "$(pwd -W 2>/dev/null || pwd)/$OUT/env"
+        cp testing/raygpu_portable/README.txt $OUT/
+        cp LICENSE $OUT/LICENSE.txt
+        case "$RUNNER_OS" in
+          Windows)
+            cp testing/raygpu_portable/PyMOL-GPU.bat $OUT/
+            7z a -tzip -bd PyMOL-GPU-Windows.zip $OUT > /dev/null ;;
+          macOS)
+            cp testing/raygpu_portable/PyMOL-GPU.command $OUT/
+            # MoltenVK (Apache 2.0) so the GPU works without Homebrew
+            brew install molten-vk
+            MVK=$(brew --prefix molten-vk)
+            cp "$MVK/lib/libMoltenVK.dylib" $OUT/env/lib/
+            cp "$(ls -d $MVK/LICENSE* | head -1)" $OUT/MoltenVK-LICENSE.txt || true
+            brew uninstall molten-vk
+            zip -qry PyMOL-GPU-macOS.zip $OUT ;;
+          Linux)
+            cp testing/raygpu_portable/PyMOL-GPU.command $OUT/PyMOL-GPU.sh
+            tar czf PyMOL-GPU-Linux.tar.gz $OUT ;;
+        esac
+        ls -la PyMOL-GPU-*
+
+    - name: Unpack into a new folder and render
+      run: |
+        set -e
+        T="$RUNNER_TEMP/try"
+        mkdir -p "$T" && cd "$T"
+        case "$RUNNER_OS" in
+          Windows) 7z x -bd "$GITHUB_WORKSPACE/PyMOL-GPU-Windows.zip" > /dev/null
+                   RUN="cmd //c PyMOL-GPU\\PyMOL-GPU.bat" ;;
+          macOS)   unzip -q "$GITHUB_WORKSPACE/PyMOL-GPU-macOS.zip"
+                   RUN=./PyMOL-GPU/PyMOL-GPU.command ;;
+          Linux)   sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libgl1 libglu1-mesa
+                   tar xzf "$GITHUB_WORKSPACE/PyMOL-GPU-Linux.tar.gz"
+                   RUN=./PyMOL-GPU/PyMOL-GPU.sh ;;
+        esac
+        # nothing sets ray_gpu here: it must be on by default
+        cat > probe.pml <<'EOF'
+        feedback enable, ray, blather
+        get ray_gpu
+        fragment trp
+        show_as sticks
+        orient
+        png probe.png, width=400, height=300, ray=1
+        EOF
+        conda deactivate || true
+        $RUN -ckq probe.pml 2>&1 | tee probe.log
+        test -s probe.png || { echo "::error::no image written"; exit 1; }
+        grep -q "ray_gpu = 1" probe.log || { echo "::error::ray_gpu is not on by default"; exit 1; }
+        if grep -q "Ray: GPU (" probe.log; then
+          echo "rendered on the GPU"
+        elif [ "$RUNNER_OS" = "macOS" ]; then
+          echo "::error::macOS fell back to the CPU with the bundled MoltenVK"
+          exit 1
+        else
+          echo "no GPU on this runner, CPU fallback rendered the image"
+        fi
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: portable-${{ matrix.name }}
+        path: PyMOL-GPU-*
+        compression-level: 0
+
   release:
-    needs: test
+    needs: [test, portable]
     if: github.event_name == 'push' || inputs.tag != ''
     runs-on: ubuntu-24.04
     steps:
@@ -229,6 +345,12 @@ jobs:
         pattern: wheels-*
         merge-multiple: true
         path: wheelhouse
+
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: portable-*
+        merge-multiple: true
+        path: portable
 
     - name: Create the draft release
       env:
@@ -240,15 +362,20 @@ jobs:
         VERSION=$(ls wheelhouse/*.whl | head -1 | xargs basename | cut -d- -f2)
         URL="https://github.com/$GH_REPO/releases/expanded_assets/$TAG"
         cat > notes.md <<EOF
-        PyMOL $VERSION with GPU ray tracing (Vulkan). Wheels for Windows (x64),
-        Linux (x86_64) and macOS (Apple silicon), Python 3.11 to 3.14.
+        PyMOL $VERSION with GPU ray tracing (Vulkan).
 
-        Install:
+        **No installation:** download the file for your computer, unzip it and
+        double-click PyMOL-GPU. Windows: PyMOL-GPU-Windows.zip. Mac (Apple M1
+        or newer): PyMOL-GPU-macOS.zip. Linux: PyMOL-GPU-Linux.tar.gz.
+
+        **For Python users:** wheels for Windows (x64), Linux (x86_64) and
+        macOS (Apple silicon), Python 3.11 to 3.14. Install:
 
             pip install PySide6 "pymol==$VERSION" --find-links $URL
 
-        Then in PyMOL: \`set ray_gpu, 1\`. macOS also needs \`brew install molten-vk\`.
+        GPU ray tracing is on by default (\`set ray_gpu, 0\` turns it off).
+        With the wheels, macOS also needs \`brew install molten-vk\`.
         See the README for details. Built from $GITHUB_SHA.
         EOF
-        gh release create "$TAG" wheelhouse/*.whl --draft --target "$GITHUB_SHA" \
+        gh release create "$TAG" portable/* wheelhouse/*.whl --draft --target "$GITHUB_SHA" \
             --title "PyMOL GPU ray tracing $TAG" --notes-file notes.md
