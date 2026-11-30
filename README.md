@@ -1,5 +1,3 @@
-# PyMOL with GPU ray tracing
-
 ![PyMOL ray tracing on the GPU: GroEL rendered in 0.6 s on an RTX 4070 Ti instead of 26 s on the CPU](docs/raygpu-collage.png)
 
 > ## Quick start: nothing to install
