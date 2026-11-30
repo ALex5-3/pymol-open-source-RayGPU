@@ -55,6 +55,21 @@ On a Mac, install MoltenVK once with [Homebrew](https://brew.sh): `brew install 
 
 ## Other ways to install
 
+### Into an Open-Source PyMOL you already have
+
+Paste this line into the PyMOL command line and press Enter:
+
+    /exec(__import__("urllib.request").request.urlopen("https://raw.githubusercontent.com/ALex5-3/pymol-open-source-RayGPU/master/raygpu_install.py").read())
+
+It downloads the matching package and replaces the PyMOL core of that
+installation, then you restart PyMOL. On Windows a small window opens and
+finishes the job after you close PyMOL. This works for Open-Source PyMOL
+installed with pip or conda on Python 3.11 to 3.14. It does not work for the
+commercial PyMOL from Schrodinger, use the quick start download there. To go
+back, reinstall PyMOL the way you installed it first.
+
+### With pip
+
 The quick start above needs nothing installed. If you already use PyMOL from
 Python, there are also prebuilt packages (wheels) for Windows (x64), Linux
 (x86_64) and macOS (Apple silicon), Python 3.11 to 3.14, on the
