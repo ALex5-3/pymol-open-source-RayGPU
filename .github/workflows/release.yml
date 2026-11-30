@@ -115,11 +115,11 @@ jobs:
         name: wheels-windows-${{ matrix.python-version }}
         path: wheelhouse/*.whl
 
+  # One job builds all four Python versions: GitHub's Apple silicon runners
+  # are scarce, and four parallel jobs were left unstarted and cancelled
   macos:
     runs-on: macos-15
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    timeout-minutes: 150
     env:
       CONDA_ROOT: "/tmp/miniforge"
     steps:
@@ -131,33 +131,39 @@ jobs:
         bash $CONDA_ROOT.sh -b -p $CONDA_ROOT
         echo "${CONDA_ROOT}/bin" >> "$GITHUB_PATH"
 
-    - name: Set up build environment
-      run: |
-        conda create --name build -c conda-forge --override-channels -y \
-            python=${{ matrix.python-version }} pip \
-            freetype glew glm libpng libxml2-devel libnetcdf nlohmann_json \
-            libvulkan-headers glslang
-
     - name: Get additional sources
       run: |
-        source activate build
         git clone --depth 1 https://github.com/rcsb/mmtf-cpp.git
-        cp -R mmtf-cpp/include/* ${CONDA_PREFIX}/include/
         git clone --depth 1 --single-branch --branch cpp_master https://github.com/msgpack/msgpack-c.git
-        cp -R msgpack-c/include/* ${CONDA_PREFIX}/include/
 
-    - name: Build and repair the wheel
+    - name: Build and repair the wheels
       run: |
-        source activate build
+        set -e
         export MACOSX_DEPLOYMENT_TARGET=12.0
-        pip wheel . -v --no-deps -w dist --config-settings ray-gpu=yes --config-settings json=True
-        pip install delocate
-        # copies the conda libraries into the wheel and fixes their paths
-        delocate-wheel -v -w wheelhouse dist/*.whl
+        BASEPATH="$PATH"
+        for v in 3.11 3.12 3.13 3.14; do
+          echo "::group::Python $v"
+          conda create --name build$v -c conda-forge --override-channels -y \
+              python=$v pip \
+              freetype glew glm libpng libxml2-devel libnetcdf nlohmann_json \
+              libvulkan-headers glslang
+          # activate by hand: the env's tools first on PATH
+          export CONDA_PREFIX="$CONDA_ROOT/envs/build$v"
+          export PATH="$CONDA_PREFIX/bin:$BASEPATH"
+          cp -R mmtf-cpp/include/* ${CONDA_PREFIX}/include/
+          cp -R msgpack-c/include/* ${CONDA_PREFIX}/include/
+          rm -rf dist
+          python -m pip wheel . -v --no-deps -w dist --config-settings ray-gpu=yes --config-settings json=True
+          python -m pip install delocate
+          # copies the conda libraries into the wheel and fixes their paths
+          delocate-wheel -v -w wheelhouse dist/*.whl
+          echo "::endgroup::"
+        done
+        ls wheelhouse
 
     - uses: actions/upload-artifact@v4
       with:
-        name: wheels-macos-${{ matrix.python-version }}
+        name: wheels-macos
         path: wheelhouse/*.whl
 
   # Install each wheel into a plain python.org Python (no conda, no build
@@ -171,6 +177,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-latest, macos-15]
         python-version: ["3.11", "3.14"]
+        exclude:
+          # Mac runners are scarce, one Python version is enough there
+          - os: macos-15
+            python-version: "3.11"
     runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/setup-python@v6
