@@ -118,7 +118,8 @@ jobs:
   # One job builds all four Python versions: GitHub's Apple silicon runners
   # are scarce, and four parallel jobs were left unstarted and cancelled
   macos:
-    runs-on: macos-15
+    # macos-15 arm64 runners were not handed out for hours on 2026-12-01
+    runs-on: macos-26
     timeout-minutes: 150
     env:
       CONDA_ROOT: "/tmp/miniforge"
@@ -175,11 +176,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15]
+        os: [ubuntu-24.04, windows-latest, macos-26]
         python-version: ["3.11", "3.14"]
         exclude:
           # Mac runners are scarce, one Python version is enough there
-          - os: macos-15
+          - os: macos-26
             python-version: "3.11"
     runs-on: ${{ matrix.os }}
     steps:
@@ -245,7 +246,7 @@ jobs:
             name: Linux
           - os: windows-latest
             name: Windows
-          - os: macos-15
+          - os: macos-26
             name: macOS
     runs-on: ${{ matrix.os }}
     defaults:
