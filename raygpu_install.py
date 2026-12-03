@@ -61,9 +61,11 @@ def _latest():
     url = "https://api.github.com/repos/%s/releases/latest" % REPO
     with urllib.request.urlopen(url) as r:
         rel = json.load(r)
-    wheels = [a["name"] for a in rel["assets"] if a["name"].endswith(".whl")]
+    tag = {"win32": "win_amd64", "linux": "x86_64", "darwin": "macosx"}[sys.platform]
+    wheels = [a["name"] for a in rel["assets"]
+              if a["name"].endswith(".whl") and tag in a["name"]]
     if not wheels:
-        raise RuntimeError("the latest release has no packages")
+        return None, None
     version = wheels[0].split("-")[1]
     links = "https://github.com/%s/releases/expanded_assets/%s" % (REPO, rel["tag_name"])
     return version, links
@@ -75,6 +77,10 @@ def main():
         _say("not possible, " + problem)
         return
     version, links = _latest()
+    if not version:
+        _say("not possible yet, the latest release has no package for this"
+             " system. Mac packages are coming soon, see the README.")
+        return
     py = _python()
     pip = [py, "-m", "pip", "install", "--no-deps", "--force-reinstall",
            "pymol==" + version, "--find-links", links]
