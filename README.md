@@ -4,8 +4,8 @@
 >
 > 1. Download the file for your computer:
 >    **[Windows](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/latest/download/PyMOL-GPU-Windows.zip)** ·
->    **[Mac (Apple M1 or newer)](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/latest/download/PyMOL-GPU-macOS.zip)** ·
->    **[Linux](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/latest/download/PyMOL-GPU-Linux.tar.gz)**
+>    **[Linux](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases/latest/download/PyMOL-GPU-Linux.tar.gz)** ·
+>    Mac (Apple M1 or newer): coming soon
 > 2. Unzip it, for example onto your Desktop (Windows: right-click the file, then "Extract All").
 > 3. Open the new folder and double-click **PyMOL-GPU** (on Linux, run `PyMOL-GPU.sh`).
 >
@@ -71,8 +71,8 @@ back, reinstall PyMOL the way you installed it first.
 ### With pip
 
 The quick start above needs nothing installed. If you already use PyMOL from
-Python, there are also prebuilt packages (wheels) for Windows (x64), Linux
-(x86_64) and macOS (Apple silicon), Python 3.11 to 3.14, on the
+Python, there are also prebuilt packages (wheels) for Windows (x64) and Linux
+(x86_64), Python 3.11 to 3.14 (macOS on Apple silicon coming soon), on the
 [Releases](https://github.com/ALex5-3/pymol-open-source-RayGPU/releases) page.
 The command for each release is in its notes, for example:
 

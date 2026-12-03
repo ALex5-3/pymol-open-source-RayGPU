@@ -9,6 +9,10 @@ name: Release wheels
 # or push a tag that starts with raygpu-v. Without a tag it only builds and
 # tests, and the wheels stay downloadable as workflow artifacts.
 #
+# "Platforms" can leave out macOS (when GitHub has no free Apple silicon
+# runner) and add it later: run again with the same tag and "mac" to build
+# only the Mac files and add them to the existing release, even a published one.
+#
 # Vulkan is not linked at build time: PyMOL looks for the Vulkan loader when
 # the first GPU render starts, so the wheels need no Vulkan runtime and fall
 # back to the CPU ray tracer on machines without one.
@@ -20,6 +24,11 @@ on:
         description: "Tag for the draft release (for example raygpu-v1). Empty: build and test only."
         required: false
         default: ""
+      platforms:
+        description: "Which systems to build"
+        type: choice
+        options: [all, windows-linux, mac]
+        default: all
   push:
     tags: ["raygpu-v*"]
   pull_request:
@@ -31,7 +40,32 @@ permissions:
   contents: write
 
 jobs:
+  # Picks the systems for this run (all of them for a pushed tag)
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      test: ${{ steps.p.outputs.test }}
+      portable: ${{ steps.p.outputs.portable }}
+    steps:
+    - id: p
+      env:
+        PLATFORMS: ${{ inputs.platforms || 'all' }}
+      run: |
+        T='[]'; P='[]'
+        if [ "$PLATFORMS" != mac ]; then
+          T='[{"os":"ubuntu-24.04","python-version":"3.11"},{"os":"ubuntu-24.04","python-version":"3.14"},{"os":"windows-latest","python-version":"3.11"},{"os":"windows-latest","python-version":"3.14"}]'
+          P='[{"os":"ubuntu-24.04","name":"Linux"},{"os":"windows-latest","name":"Windows"}]'
+        fi
+        if [ "$PLATFORMS" != windows-linux ]; then
+          # Mac runners are scarce, one Python version is enough there
+          T=$(echo "$T" | jq -c '. + [{"os":"macos-15","python-version":"3.14"}]')
+          P=$(echo "$P" | jq -c '. + [{"os":"macos-15","name":"macOS"}]')
+        fi
+        echo "test=$T" >> "$GITHUB_OUTPUT"
+        echo "portable=$P" >> "$GITHUB_OUTPUT"
+
   linux:
+    if: inputs.platforms != 'mac'
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v6
@@ -71,6 +105,7 @@ jobs:
         path: wheelhouse/*.whl
 
   windows:
+    if: inputs.platforms != 'mac'
     runs-on: windows-latest
     strategy:
       matrix:
@@ -118,6 +153,7 @@ jobs:
   # One job builds all four Python versions: GitHub's Apple silicon runners
   # are scarce, and four parallel jobs were left unstarted and cancelled
   macos:
+    if: inputs.platforms != 'windows-linux'
     runs-on: macos-15
     timeout-minutes: 150
     env:
@@ -171,16 +207,13 @@ jobs:
   # the CPU fallback. The macOS runner has a virtual GPU: with only
   # "brew install molten-vk" the GPU path must run.
   test:
-    needs: [linux, windows, macos]
+    needs: [plan, linux, windows, macos]
+    # skipped build jobs (systems left out above) are fine, failed ones are not
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15]
-        python-version: ["3.11", "3.14"]
-        exclude:
-          # Mac runners are scarce, one Python version is enough there
-          - os: macos-15
-            python-version: "3.11"
+        include: ${{ fromJSON(needs.plan.outputs.test) }}
     runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/setup-python@v6
@@ -236,17 +269,13 @@ jobs:
   # The bundle is unpacked into a fresh folder and started the way a user
   # would, with GPU ray tracing on by default.
   portable:
-    needs: [linux, windows, macos]
+    needs: [plan, linux, windows, macos]
+    # skipped build jobs (systems left out above) are fine, failed ones are not
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            name: Linux
-          - os: windows-latest
-            name: Windows
-          - os: macos-15
-            name: macOS
+        include: ${{ fromJSON(needs.plan.outputs.portable) }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -347,7 +376,7 @@ jobs:
 
   release:
     needs: [test, portable]
-    if: github.event_name == 'push' || inputs.tag != ''
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.portable.result == 'success' && (github.event_name == 'push' || inputs.tag != '') }}
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/download-artifact@v4
@@ -362,30 +391,46 @@ jobs:
         merge-multiple: true
         path: portable
 
-    - name: Create the draft release
+    - name: Create the draft release, or add the files to it
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         TAG: ${{ inputs.tag || github.ref_name }}
       run: |
-        ls wheelhouse
-        VERSION=$(ls wheelhouse/*.whl | head -1 | xargs basename | cut -d- -f2)
+        ls wheelhouse portable
+        if gh release view "$TAG" > /dev/null 2>&1; then
+          # a later run (for example "mac") adds its files, replacing same-named ones
+          gh release upload "$TAG" portable/* wheelhouse/*.whl --clobber
+        else
+          gh release create "$TAG" portable/* wheelhouse/*.whl --draft --target "$GITHUB_SHA" \
+              --title "PyMOL GPU ray tracing $TAG" --notes "files are being added"
+        fi
+
+        # notes that match the files the release has now
+        ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+        VERSION=$(echo "$ASSETS" | grep '\.whl$' | head -1 | cut -d- -f2)
         URL="https://github.com/$GH_REPO/releases/expanded_assets/$TAG"
+        if echo "$ASSETS" | grep -q '^PyMOL-GPU-macOS.zip$'; then
+          DL="Windows: PyMOL-GPU-Windows.zip. Mac (Apple M1 or newer): PyMOL-GPU-macOS.zip. Linux: PyMOL-GPU-Linux.tar.gz."
+          WH="Windows (x64), Linux (x86_64) and macOS (Apple silicon)"
+          MAC="With the wheels, macOS also needs \`brew install molten-vk\`."
+        else
+          DL="Windows: PyMOL-GPU-Windows.zip. Linux: PyMOL-GPU-Linux.tar.gz. Mac: coming soon."
+          WH="Windows (x64) and Linux (x86_64)"
+          MAC="Mac files will be added to this release soon."
+        fi
         cat > notes.md <<EOF
         PyMOL $VERSION with GPU ray tracing (Vulkan).
 
         **No installation:** download the file for your computer, unzip it and
-        double-click PyMOL-GPU. Windows: PyMOL-GPU-Windows.zip. Mac (Apple M1
-        or newer): PyMOL-GPU-macOS.zip. Linux: PyMOL-GPU-Linux.tar.gz.
+        double-click PyMOL-GPU. $DL
 
-        **For Python users:** wheels for Windows (x64), Linux (x86_64) and
-        macOS (Apple silicon), Python 3.11 to 3.14. Install:
+        **For Python users:** wheels for $WH, Python 3.11 to 3.14. Install:
 
             pip install PySide6 "pymol==$VERSION" --find-links $URL
 
         GPU ray tracing is on by default (\`set ray_gpu, 0\` turns it off).
-        With the wheels, macOS also needs \`brew install molten-vk\`.
-        See the README for details. Built from $GITHUB_SHA.
+        $MAC
+        See the README for details.
         EOF
-        gh release create "$TAG" portable/* wheelhouse/*.whl --draft --target "$GITHUB_SHA" \
-            --title "PyMOL GPU ray tracing $TAG" --notes-file notes.md
+        gh release edit "$TAG" --notes-file notes.md
