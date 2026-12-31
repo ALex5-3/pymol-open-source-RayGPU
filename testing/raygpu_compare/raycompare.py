@@ -4,7 +4,7 @@ CPU versus GPU ray tracing comparison harness for PyMOL.
 
 Renders a fixed set of scenes (see scenes.py) with PyMOL's ray tracer,
 stores reference images and timings, and compares a candidate renderer
-(for example the future ``ray_gpu`` path) against them pixel by pixel.
+(for example the ``ray_gpu`` path) against them pixel by pixel.
 
 Typical use:
 
@@ -14,7 +14,7 @@ Typical use:
     # 2. Check that the CPU path reproduces its own references
     python testing/raygpu_compare/raycompare.py compare --candidate cpu
 
-    # 3. Once ray_gpu exists, compare it against the CPU references
+    # 3. Compare the GPU path against the CPU references
     python testing/raygpu_compare/raycompare.py compare --candidate gpu
 
     # Compare any two images directly
@@ -152,7 +152,6 @@ def get_cmd():
             raise SetupError("cannot import pymol (%s). Build and install "
                              "this repository first, for example "
                              "'pip install --no-build-isolation .'" % e)
-        cmd.feedback("disable", "all", "everything")
         _cmd = cmd
     return _cmd
 
@@ -201,7 +200,10 @@ def render_scene(record, width, height, repeat, png_path, settings=(),
     """
     cmd = get_cmd()
     cmd.reinitialize()
-    cmd.feedback("disable", "all", "everything")
+    # RayGPU defaults to on. Start from the CPU for every reference and
+    # self-check, then apply any explicit candidate settings below.
+    if has_setting(cmd, "ray_gpu"):
+        cmd.set("ray_gpu", 0)
     if threads:
         cmd.set("max_threads", threads)
     scene_defs.apply_base(cmd)
@@ -505,7 +507,7 @@ def main(argv=None):
     p = sub.add_parser("compare", help="render a candidate and compare to references")
     add_render_args(p)
     p.add_argument("--candidate", choices=["gpu", "cpu", "custom"], default="gpu",
-                   help="gpu sets ray_gpu=1, cpu renders unchanged (self check), "
+                   help="gpu sets ray_gpu=1, cpu sets ray_gpu=0 when available, "
                         "custom applies only --set (default %(default)s)")
     p.add_argument("--set", action="append", metavar="NAME=VALUE",
                    help="extra PyMOL setting for the candidate, repeatable")

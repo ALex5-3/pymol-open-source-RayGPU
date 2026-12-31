@@ -1,8 +1,10 @@
 # GPU ray tracing (`ray_gpu`)
 
-GPU path for `ray`/`png ray=1` (milestones 1 to 3). Off by default:
+GPU rendering is on by default for `ray` and `png ray=1`. To use the CPU:
 
-    set ray_gpu, 1
+    set ray_gpu, 0
+
+Use `set ray_gpu, 1` to enable GPU rendering again.
 
 ## How it fits into RayRender
 
