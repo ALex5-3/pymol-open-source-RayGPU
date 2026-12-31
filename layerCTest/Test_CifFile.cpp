@@ -1,5 +1,7 @@
 #include "Test.h"
 
+#include <catch2/catch_approx.hpp>
+
 #include "CifFile.h"
 
 using namespace pymol::test;
@@ -99,8 +101,8 @@ TEST_CASE("misc", "[CifFile]")
   // type deducted from default value
 
   REQUIRE(data->get_opt("_cat2.key1")->as(0, 99) / 3 == 3); // int
-  REQUIRE(data->get_opt("_cat2.key1")->as(0, 99) / 3 != Approx(10. / 3.)); // int
-  REQUIRE(data->get_opt("_cat2.key1")->as(0, 99.) / 3 == Approx(10. / 3.)); // double
+  REQUIRE(data->get_opt("_cat2.key1")->as(0, 99) / 3 != Catch::Approx(10. / 3.)); // int
+  REQUIRE(data->get_opt("_cat2.key1")->as(0, 99.) / 3 == Catch::Approx(10. / 3.)); // double
   REQUIRE(data->get_opt("_cat2.key2")->as(0, 99.) == 0.1);
   REQUIRE(data->get_opt("_cat2.key3")->as(0, 99.f) == 99.f);
   REQUIRE(data->get_opt("_cat2.key4")->as(0, std::string("type deducted")) == "foo");
@@ -142,10 +144,26 @@ TEST_CASE("misc", "[CifFile]")
 
   // float parsing
 
-  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float1")->as<float>() == Approx(1230.f));
-  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float1")->as<double>() == Approx(1230.00000));
-  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float2")->as<double>() == Approx(12.3400000));
-  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float3")->as<double>() == Approx(1.23456789));
+  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float1")->as<float>() == Catch::Approx(1230.f));
+  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float1")->as<double>() == Catch::Approx(1230.00000));
+  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float2")->as<double>() == Catch::Approx(12.3400000));
+  REQUIRE(blocks.find("baz")->second.get_opt("_typed_float3")->as<double>() == Catch::Approx(1.23456789));
+}
+
+TEST_CASE("get_category lists the items of one category", "[CifFile]")
+{
+  pymol::cif_file cf(nullptr, SAMPLE_CIF_STR);
+  auto const& block = cf.datablocks().find("FOO")->second;
+  auto const items = block.get_category("_cat2");
+  REQUIRE(items.size() == 4);
+  // std::string, since Catch's string_view printer does not link on Windows
+  CHECK(std::string(items[0].first) == "key1");
+  CHECK(std::string(items[3].first) == "key4");
+  CHECK(items[0].second->as_s(1) == std::string("11"));
+  CHECK(items[2].second->as_s(0) == std::string(""));
+  CHECK(block.get_category("_cat1").size() == 5);
+  CHECK(block.get_category("_cat").empty());
+  CHECK(block.get_category("_missing").empty());
 }
 
 // vi:sw=2:expandtab
