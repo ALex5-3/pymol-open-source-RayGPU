@@ -4,8 +4,10 @@ import json
 import os
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
+import textwrap
 
 import numpy
 import pytest
@@ -71,6 +73,22 @@ def test_bcif_export_multi_object():
     finally:
         if os.path.exists(bcif_file):
             os.unlink(bcif_file)
+
+
+@test_utils.requires_version("3.2")
+def test_bcif_export_roundtrip_properties(tmp_path):
+    cmd.load(test_utils.datafile("1pup.cif"), "orig")
+    cmd.alter("orig", "properties['entity_id'] = '7'")
+    bcif_file = str(tmp_path / "rt.bcif")
+    cmd.save(bcif_file, "orig")
+    cmd.load(bcif_file, "copy")
+
+    expr = "(resi, alt, segi, chain, properties['entity_id'])"
+    atoms = {"orig": [], "copy": []}
+    for name, out in atoms.items():
+        cmd.iterate(name, f"out.append({expr})", space={"out": out})
+    assert atoms["copy"] == atoms["orig"]
+    assert cmd.get_symmetry("copy") == cmd.get_symmetry("orig")
 
 
 def _srgb_to_linear(c):
@@ -443,6 +461,46 @@ def test_glb_export_empty(suffix):
             os.unlink(out_file)
 
 
+def _hide_in_group(name):
+    """Put `name` in a new group and disable the group, without a redraw"""
+    cmd.group("grp", name)
+    cmd.disable("grp")
+
+
+@test_utils.requires_version("3.2")
+def test_png_ray_skips_object_in_disabled_group():
+    '''
+    png with ray=1 traced the scene members left over from the last redraw.
+    Headless, or in a script that runs before the GUI redraws, an object in a
+    group that was just disabled was still drawn.
+    '''
+    from io import BytesIO
+    from PIL import Image
+
+    def molecule_pixels():
+        png = cmd.png(None, width=200, height=150, ray=1)
+        with Image.open(BytesIO(png)) as img:
+            rgb = numpy.asarray(img.convert("RGB"))
+        # pixels that are not the black background
+        return int((rgb.max(axis=-1) > 10).sum())
+
+    cmd.fragment("ala")
+    cmd.show_as("spheres")
+    assert molecule_pixels() > 1000
+    _hide_in_group("ala")
+    assert molecule_pixels() == 0
+
+
+@test_utils.requires_version("3.2")
+def test_povray_export_skips_object_in_disabled_group():
+    '''Geometry exports trace the scene like png ray=1 and had the same gap'''
+    cmd.fragment("ala")
+    cmd.show_as("spheres")
+    assert cmd.get_povray()[1].count("sphere") == 10
+    _hide_in_group("ala")
+    assert "sphere" not in cmd.get_povray()[1]
+
+
 @pytest.mark.parametrize("ext", [
     "pse", "pse.gz", "pdb",
     pytest.param("glb", marks=requires_gltf),
@@ -485,6 +543,34 @@ def test_save_failure_keeps_existing_file(ext, tmp_path, monkeypatch):
     assert os.listdir(tmp_path) == [f"model.{ext}"]
 
 
+@pytest.mark.parametrize("zipped", ["gz", "bz2"])
+@pytest.mark.parametrize("ext, format", [
+    ("mmod", "mmod"),
+    ("mmd", "mmod"),
+    ("pkl", "pkl"),
+    ("pkla", "pkla"),
+    ("png", "png"),
+    ("gltf", "gltf"),
+])
+def test_save_rejects_unsupported_compression(ext, format, zipped, tmp_path):
+    """Formats which write the file themselves can't be compressed"""
+    cmd.fragment("ala")
+    with pytest.raises(pymol.CmdException,
+                       match=f"{zipped} not supported for {format}$"):
+        cmd.save(str(tmp_path / f"model.{ext}.{zipped}"), "ala")
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("zipped, magic", [("gz", b"\x1f\x8b"), ("bz2", b"BZh")])
+def test_save_compresses_supported_format(zipped, magic, tmp_path):
+    filename = tmp_path / f"model.pdb.{zipped}"
+    cmd.fragment("ala")
+    cmd.save(str(filename), "ala")
+    assert filename.read_bytes().startswith(magic)
+    cmd.load(str(filename), "reloaded")
+    assert cmd.count_atoms("reloaded") == cmd.count_atoms("ala")
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
 def test_save_keeps_file_mode(tmp_path):
     filename = str(tmp_path / "model.pdb")
@@ -517,3 +603,86 @@ def test_save_writes_through_symlink(tmp_path):
     cmd.save(str(link))
     assert link.is_symlink()
     assert target.stat().st_size > 0
+
+
+@pytest.mark.parametrize('format, deprecated', [('mmtf', True), ('bcif', False)])
+def test_mmtf_export_is_deprecated(format, deprecated, capfd):
+    cmd.fragment('gly')
+    capfd.readouterr()
+    assert cmd.get_bytes(format)
+    assert ('MMTF export is deprecated' in capfd.readouterr().out) == deprecated
+
+
+def _count_molecule_pixels(filename):
+    """Number of pixels that are not the black background"""
+    from PIL import Image
+    with Image.open(filename) as img:
+        rgb = numpy.asarray(img.convert("RGB"))
+    return int((rgb.max(axis=-1) > 10).sum())
+
+
+@pytest.mark.skipif(sys.platform != "darwin",
+                    reason="launches the Qt GUI for OpenGL")
+def test_png_size_before_redraw_updates_scene(tmp_path):
+    '''
+    A script on the command line runs before the GUI redraws, so nothing
+    has updated the scene yet. png with a size and ray=0 rendered the scene
+    without building it first: it wrote only the background for a new
+    molecule, and still showed a molecule in a group that was just hidden.
+    '''
+    ready, done = "PNG-UPDATE-READY", "PNG-UPDATE-DONE"
+    gl_png = tmp_path / "gl.png"
+    ray_png = tmp_path / "ray.png"
+    hidden_png = tmp_path / "hidden.png"
+    script = tmp_path / "png_update.py"
+    script.write_text(textwrap.dedent(f"""
+        from pymol import cmd
+        print({ready!r}, flush=True)
+        try:
+            cmd.fragment("ala")
+            cmd.show_as("spheres")
+            cmd.png({str(gl_png)!r}, width=200, height=150, ray=0)
+            cmd.png({str(ray_png)!r}, width=200, height=150, ray=1)
+            cmd.group("grp", "ala")
+            cmd.disable("grp")
+            cmd.png({str(hidden_png)!r}, width=200, height=150, ray=0)
+            print({done!r}, flush=True)
+        finally:
+            cmd.quit()
+    """))
+    # An inherited offscreen platform has no OpenGL context and crashes the GUI
+    env = {k: v for k, v in os.environ.items() if k != "QT_QPA_PLATFORM"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "pymol", "-kq", "-W", "200", "-H", "150",
+         str(script)], env=env, capture_output=True, text=True, timeout=300)
+    if ready not in proc.stdout:
+        pytest.skip(f"GUI did not start (exit {proc.returncode})")
+    assert done in proc.stdout, (
+        f"exit code {proc.returncode}\n{proc.stdout[-2000:]}"
+        f"\n{proc.stderr[-2000:]}")
+
+    # The ray traced image shows the same view without depending on GL
+    ray_count = _count_molecule_pixels(ray_png)
+    assert ray_count > 1000
+    gl_count = _count_molecule_pixels(gl_png)
+    assert gl_count == pytest.approx(ray_count, rel=0.2)
+    assert _count_molecule_pixels(hidden_png) == 0
+
+
+@test_utils.requires_version("3.2")
+def test_mol2_carboxyl_oxygen_types():
+    """Test that O.co2 is only used for carboxylates, not for esters or acids"""
+    cmd.fragment("glu", "carboxylate")
+    cmd.fragment("gluh", "acid")
+    cmd.fragment("glu", "ester")
+    cmd.alter("ester and name OE2", "formal_charge = 0")
+    cmd.edit("ester and name OE2")
+    cmd.attach("C", 4, 4, "CM")
+
+    def carboxyl_types(name):
+        atoms = [line.split() for line in cmd.get_str("mol2", name).splitlines()]
+        return {a[1]: a[5] for a in atoms if a[1:2] in (["OE1"], ["OE2"])}
+
+    assert carboxyl_types("carboxylate") == {"OE1": "O.co2", "OE2": "O.co2"}
+    assert carboxyl_types("acid") == {"OE1": "O.2", "OE2": "O.3"}
+    assert carboxyl_types("ester") == {"OE1": "O.2", "OE2": "O.3"}

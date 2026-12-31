@@ -5,11 +5,11 @@ on: [push, pull_request]
 jobs:
   build-Linux:
 
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
 
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
     - uses: actions/checkout@v6
@@ -23,11 +23,10 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get --no-install-recommends install \
-            catch2 \
             libfreetype6-dev \
             libglew-dev \
             libglm-dev \
-            libmsgpack-dev \
+            libmsgpack-cxx-dev \
             libnetcdf-dev \
             nlohmann-json3-dev \
             libpng-dev \
@@ -56,7 +55,7 @@ jobs:
 
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     env:
       CONDA_ENV_NAME: "testing_env"
@@ -79,7 +78,7 @@ jobs:
         conda create --name $env:CONDA_ENV_NAME -c conda-forge -c schrodinger --override-channels `
             python=${{ matrix.python-version }} `
             pip `
-            catch2=2.13.3 `
+            catch2=3.* `
             freetype `
             glew `
             glm `
@@ -115,7 +114,7 @@ jobs:
 
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     env:
       CONDA_ROOT: "/tmp/miniforge"
@@ -138,7 +137,7 @@ jobs:
         conda create --name $CONDA_ENV_NAME -c conda-forge -c schrodinger --override-channels \
             python=${{ matrix.python-version }} \
             pip \
-            catch2=2.13.3 \
+            catch2=3.* \
             freetype \
             glew \
             glm \

@@ -92,6 +92,14 @@ def _render(record, path, settings=()):
     return rc.load_rgb(str(path))
 
 
+def test_reference_forces_cpu(cmd, tmp_path):
+    if not rc.has_setting(cmd, "ray_gpu"):
+        pytest.skip("no ray_gpu setting in this build")
+    record = scene_defs.SCENES["ball_and_stick"]
+    _render(record, tmp_path / "reference.png")
+    assert cmd.get_setting_int("ray_gpu") == 0
+
+
 def test_cpu_is_reproducible(cmd, tmp_path):
     record = scene_defs.SCENES["ball_and_stick"]
     a = _render(record, tmp_path / "a.png")
@@ -107,6 +115,7 @@ def test_gpu_matches_cpu(cmd, tmp_path, name):
     record = scene_defs.SCENES[name]
     ref = _render(record, tmp_path / "cpu.png")
     cand = _render(record, tmp_path / "gpu.png", [("ray_gpu", "1")])
+    assert cmd.get_setting_int("ray_gpu") == 1
     m = rc.compare_arrays(ref, cand)
     if not m["passed"]:
         rc.write_diff_image(ref, m["_per_pixel"], m["pixel_tol"],

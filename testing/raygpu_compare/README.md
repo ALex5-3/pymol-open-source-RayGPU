@@ -1,7 +1,11 @@
 # CPU versus GPU ray trace comparison
 
-A small harness for checking a GPU ray tracing path (the planned `ray_gpu`
-setting) against PyMOL's CPU ray tracer, image by image, with timings.
+This harness compares `ray_gpu` against PyMOL's CPU ray tracer, image by
+image, with timings. Regenerate old references before comparing: older
+versions of the harness used the default renderer, which could be the GPU.
+References and CPU self-checks now explicitly disable GPU rendering on
+builds that support it. GPU candidates request it, but PyMOL can still
+fall back to the CPU. Check the ray feedback to verify the device.
 
 ## Quick start
 
@@ -18,7 +22,7 @@ python testing/raygpu_compare/raycompare.py reference
 # self check: render on the CPU again and compare against the references
 python testing/raygpu_compare/raycompare.py compare --candidate cpu
 
-# once ray_gpu exists: compare the GPU path against the CPU references
+# compare the GPU path against the CPU references
 python testing/raygpu_compare/raycompare.py compare --candidate gpu
 
 # only the scenes the first GPU milestone has to support

@@ -20,10 +20,9 @@
 
 This is a fork of [Open-Source PyMOL](https://github.com/schrodinger/pymol-open-source)
 that runs PyMOL's ray tracer (`ray`, `png ray=1`) on the graphics card.
-It uses Vulkan, so it works with GPUs from any vendor, and the pictures are
-the same as from PyMOL's own CPU ray tracer. Everything else in PyMOL is
-unchanged. If a scene uses a feature the GPU path does not handle, or there
-is no GPU, PyMOL quietly uses the CPU ray tracer as before.
+It uses Vulkan and falls back to PyMOL's CPU ray tracer if the GPU is
+unavailable or the scene uses an unsupported feature. Rounding can cause
+small differences between the CPU and GPU images, especially near edges.
 
 ## How much faster
 
@@ -35,10 +34,11 @@ GroEL (PDB 1AON), 3840x2160 image, `antialias 2`:
 | Intel UHD 770 (integrated graphics of the same CPU) | 1.6 s |
 | NVIDIA RTX 4070 Ti | 0.6 s |
 
-Even the integrated Intel graphics beat the CPU on every test scene. On each
-GPU the images were compared with the CPU ray tracer on 9 reference scenes
-(sticks, spheres, cartoon, surfaces, transparency, outlines, perspective,
-several lights) and match it.
+On Windows, the RTX 4070 Ti and Intel UHD 770 both passed all nine
+[CPU comparison scenes](testing/raygpu_compare/README.md) at 640x480.
+At most three pixels per image differed by more than 8 levels in any
+RGB channel. These comparisons used the CPU renderer explicitly and are
+separate from the 4K GroEL timing above.
 
 ## Supported hardware
 
